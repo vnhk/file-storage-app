@@ -13,11 +13,14 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -68,10 +71,19 @@ public class FileStorageApiHelper {
         Path file = fileServiceManager.getFile(uuid);
         String filename = file.getFileName().toString().toLowerCase();
         String ext = filename.contains(".") ? filename.substring(filename.lastIndexOf('.') + 1) : "";
+        log.info("Thumbnail request resolved uuid={}, filename={}, path={}, extension={}, size={}, encrypted={}, scale={}, maxSize={}",
+                uuid, metadata.getFilename(), metadata.getPath(), ext, metadata.getFileSize(), metadata.isEncrypted(), scale, maxSize);
 
         if (IMAGE_EXTENSIONS.contains(ext)) {
-            return getResponseEntityForImages(uuid, session, metadata, file, scale, maxSize);
+            try {
+                return getResponseEntityForImages(uuid, session, metadata, file, scale, maxSize);
+            } catch (IOException | RuntimeException e) {
+                log.error("Thumbnail generation failed uuid={}, filename={}, path={}, extension={}, size={}, encrypted={}",
+                        uuid, metadata.getFilename(), metadata.getPath(), ext, metadata.getFileSize(), metadata.isEncrypted(), e);
+                throw e;
+            }
         } else {
+            log.info("Thumbnail uses non-image preview uuid={}, filename={}, extension={}", uuid, metadata.getFilename(), ext);
             return getResponseEntityForNonImages(uuid, session, metadata, file);
         }
     }
@@ -229,10 +241,40 @@ public class FileStorageApiHelper {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
 
-        BufferedImage original = ImageIO.read(new ByteArrayInputStream(fileBytes));
+        BufferedImage original;
+        String imageFormat;
+        try (ImageInputStream imageInput = ImageIO.createImageInputStream(new ByteArrayInputStream(fileBytes))) {
+            if (imageInput == null) {
+                log.warn("Thumbnail image input could not be created uuid={}, filename={}, bytes={}",
+                        uuid, metadata.getFilename(), fileBytes.length);
+                return ResponseEntity.notFound().build();
+            }
+
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(imageInput);
+            if (!readers.hasNext()) {
+                log.warn("Thumbnail image decoder not found uuid={}, filename={}, extension={}, bytes={}, header={}",
+                        uuid, metadata.getFilename(), metadata.getExtension(), fileBytes.length, getFileHeaderHex(fileBytes));
+                return ResponseEntity.notFound().build();
+            }
+
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(imageInput, true, true);
+                imageFormat = reader.getFormatName();
+                original = reader.read(0);
+            } finally {
+                reader.dispose();
+            }
+        }
+
         if (original == null) {
+            log.warn("Thumbnail decoder returned no image uuid={}, filename={}, format={}, bytes={}",
+                    uuid, metadata.getFilename(), imageFormat, fileBytes.length);
             return ResponseEntity.notFound().build();
         }
+
+        log.info("Thumbnail image decoded uuid={}, filename={}, format={}, width={}, height={}, bytes={}",
+                uuid, metadata.getFilename(), imageFormat, original.getWidth(), original.getHeight(), fileBytes.length);
 
         byte[] renderedBytes = scaleAndRenderImage(original, shouldScale, maxSizeRequested);
 
@@ -240,6 +282,15 @@ public class FileStorageApiHelper {
                 .contentType(MediaType.IMAGE_JPEG)
                 .header(HttpHeaders.CACHE_CONTROL, THUMBNAIL_CACHE_CONTROL)
                 .body(renderedBytes);
+    }
+
+    private String getFileHeaderHex(byte[] fileBytes) {
+        int headerLength = Math.min(fileBytes.length, 16);
+        StringBuilder header = new StringBuilder(headerLength * 2);
+        for (int i = 0; i < headerLength; i++) {
+            header.append(String.format("%02x", fileBytes[i]));
+        }
+        return header.toString();
     }
 
     private byte[] scaleAndRenderImage(BufferedImage original, boolean shouldScale, Double maxSizeRequested) throws IOException {
