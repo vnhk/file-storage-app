@@ -131,6 +131,10 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
                 for (Metadata trashed : trashedItems) {
                     deletePermanently(trashed);
                 }
+                // Hibernate may execute INSERT actions before queued DELETE actions at
+                // transaction flush. Flush the removals now because the replacement
+                // has the same unique (path, filename) key as the trashed metadata.
+                fileDBStorageService.flushPendingChanges();
             }
         }
 

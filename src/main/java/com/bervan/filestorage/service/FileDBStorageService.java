@@ -82,6 +82,10 @@ public class FileDBStorageService {
         fileEntityRepository.delete(metadata);
     }
 
+    public void flushPendingChanges() {
+        fileEntityRepository.flush();
+    }
+
     public void moveToTrash(Metadata metadata) {
         if (metadata == null) return;
         log.info("Moving metadata to trash: {}{}", metadata.getPath(), metadata.getFilename());
