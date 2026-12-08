@@ -2,12 +2,16 @@ package com.bervan.filestorage.service;
 
 import com.bervan.filestorage.model.FileUploadException;
 import com.bervan.filestorage.model.Metadata;
+import com.bervan.common.user.User;
+import com.bervan.common.user.UserRepository;
 import com.bervan.logging.JsonLogger;
 import jakarta.annotation.PostConstruct;
 import org.apache.commons.io.FilenameUtils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.io.File;
 import java.io.IOException;
@@ -38,8 +42,10 @@ public class FileDiskStorageService {
     @Value("${global-tmp-dir.file-storage-relative-path}")
     private String GLOBAL_TMP_DIR;
 
-    public FileDiskStorageService() {
+    private final UserRepository userRepository;
 
+    public FileDiskStorageService(UserRepository userRepository) {
+        this.userRepository = userRepository;
     }
 
     @PostConstruct
@@ -85,31 +91,19 @@ public class FileDiskStorageService {
     }
 
     public String store(MultipartFile file, String path, String fileName) {
-        String FOLDER = getStorageFolderPath(path);
-        log.info("Saving on a disk: " + fileName + " in path: " + path);
+        return store(file, path, fileName, getCurrentUsername());
+    }
 
-        //????
-        path = path.replaceAll(FOLDER, "");
-        // ???
-        if (!path.isBlank()) {
-            if (!path.startsWith(File.separator)) {
-                path = File.separator + path;
-            }
-        }
-
-        fileName = getFileName(path, fileName);
-
+    public String store(MultipartFile file, String path, String fileName, String username) {
+        Path destinationDirectory = getUserDirectory(path, username);
+        log.info("Saving on a disk: {} in logical path: {} for owner: {}", fileName, path, username);
+        fileName = getAvailableFileName(destinationDirectory, fileName);
         try {
-            if (path.endsWith(File.separator)) {
-                path = path.substring(0, path.length() - 1);
-            }
-            String destination = FOLDER + path + File.separator + fileName;
-            log.info("Saving on a disk " + fileName + " in destination: " + destination);
-            File fileTmp = new File(destination);
-            File directory = new File(FOLDER + path + File.separator);
-            directory.mkdirs();
-            file.transferTo(fileTmp);
-            log.info("Saved on a disk" + fileName + " in destination: " + fileTmp.getAbsolutePath());
+            Files.createDirectories(destinationDirectory);
+            Path destination = destinationDirectory.resolve(fileName).normalize();
+            ensureInside(destinationDirectory, destination);
+            file.transferTo(destination);
+            log.info("Saved on a disk {} for owner {} at {}", fileName, username, destination);
         } catch (IOException e) {
             log.error("Failed to store file", e);
             throw new FileUploadException(e.getMessage());
@@ -118,19 +112,17 @@ public class FileDiskStorageService {
     }
 
     public String storeTmp(MultipartFile file, String fileName) {
-        String FOLDER = getStorageFolderPath(GLOBAL_TMP_DIR);
-
-        log.info("Saving tmp " + fileName);
-
-        fileName = getFileName(GLOBAL_TMP_DIR, fileName);
+        Path storageBase = Paths.get(getStorageFolderPath(GLOBAL_TMP_DIR)).toAbsolutePath().normalize();
+        Path destinationDirectory = storageBase.resolve(getSafeRelativePath(GLOBAL_TMP_DIR)).normalize();
+        ensureInside(storageBase, destinationDirectory);
+        log.info("Saving tmp {}", fileName);
         try {
-            String destination = FOLDER + GLOBAL_TMP_DIR + File.separator + fileName;
-            log.info("Saving " + fileName + " in destination: " + destination);
-            File fileTmp = new File(destination);
-            File directory = new File(FOLDER + GLOBAL_TMP_DIR + File.separator);
-            directory.mkdirs();
-            file.transferTo(fileTmp);
-            log.info("Saved " + fileName + " in destination: " + fileTmp.getAbsolutePath());
+            Files.createDirectories(destinationDirectory);
+            fileName = getAvailableFileName(destinationDirectory, fileName);
+            Path destination = destinationDirectory.resolve(fileName);
+            ensureInside(destinationDirectory, destination);
+            file.transferTo(destination);
+            log.info("Saved tmp {} at {}", fileName, destination);
         } catch (IOException e) {
             log.error("Failed to store tmp file", e);
             throw new FileUploadException(e.getMessage());
@@ -139,15 +131,21 @@ public class FileDiskStorageService {
     }
 
     public List<Metadata> getAllFilesInFolder(String directory) {
+        return getAllFilesInFolder(directory, getCurrentUsername());
+    }
+
+    public List<Metadata> getAllFilesInFolder(String directory, String username) {
         List<Metadata> fileInfos = new ArrayList<>();
+        Path relativeDirectory = getSafeRelativePath(directory);
         for (String FOLDER : FOLDERS) {
             try {
                 String path = folderMapping.get(FOLDER);
-                Path root = Paths.get(path).toAbsolutePath().normalize();
+                Path configuredRoot = Paths.get(path).toAbsolutePath().normalize();
+                Path root = getUserRoot(configuredRoot, username);
                 if (!Files.isDirectory(root) || !Files.isReadable(root)) {
                     throw new IOException("Storage root is unavailable: " + root);
                 }
-                Path selected = root.resolve(directory.substring(1)).normalize();
+                Path selected = root.resolve(relativeDirectory).normalize();
                 if (!selected.startsWith(root)) {
                     throw new IOException("Directory is outside the storage root");
                 }
@@ -185,6 +183,57 @@ public class FileDiskStorageService {
         }
 
         return folderMapping.get(folderNameBasedOnRules);
+    }
+
+    private Path getUserDirectory(String logicalPath, String username) {
+        Path configuredRoot = Paths.get(getStorageFolderPath(logicalPath)).toAbsolutePath().normalize();
+        Path userRoot = getUserRoot(configuredRoot, username);
+        Path result = userRoot.resolve(getSafeRelativePath(logicalPath)).normalize();
+        ensureInside(userRoot, result);
+        return result;
+    }
+
+    private Path getUserRoot(Path configuredRoot, String username) {
+        if (username == null || username.isBlank() || username.equals(".") || username.equals("..")
+                || username.contains("/") || username.contains("\\")) {
+            throw new IllegalArgumentException("Invalid storage owner username");
+        }
+        Path userRoot = configuredRoot.resolve(username).normalize();
+        ensureInside(configuredRoot, userRoot);
+        return userRoot;
+    }
+
+    private Path getSafeRelativePath(String path) {
+        String normalized = path == null ? "" : path.replace('\\', '/').trim();
+        while (normalized.startsWith("/")) normalized = normalized.substring(1);
+        Path relative = Paths.get(normalized).normalize();
+        if (relative.isAbsolute() || relative.startsWith("..")) {
+            throw new IllegalArgumentException("Storage path must remain inside the user's root");
+        }
+        return relative;
+    }
+
+    private void ensureInside(Path root, Path target) {
+        if (!target.toAbsolutePath().normalize().startsWith(root.toAbsolutePath().normalize())) {
+            throw new IllegalArgumentException("Storage path is outside the user's root");
+        }
+    }
+
+    private String getCurrentUsername() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.getPrincipal() instanceof User user) {
+            return user.getUsername();
+        }
+        if (userRepository != null) {
+            List<User> activeUsers = userRepository.findByLockedAccountFalseAndDeletedFalse();
+            if (activeUsers.size() == 1) {
+                return activeUsers.get(0).getUsername();
+            }
+            if (activeUsers.size() > 1) {
+                throw new IllegalStateException("Cannot infer a storage owner when multiple active users exist");
+            }
+        }
+        throw new IllegalStateException("Authenticated file storage owner is required");
     }
 
     private boolean matchesPattern(String path, String pattern) {
@@ -262,8 +311,15 @@ public class FileDiskStorageService {
 
 
     public Path getFile(String path) {
-        File file = new File(getDestination(path, ""));
-        return file.toPath();
+        return getFile(path, getCurrentUsername());
+    }
+
+    public Path getFile(String path, String username) {
+        return getUserDirectory(path, username);
+    }
+
+    public boolean exists(String path, String username) {
+        return Files.exists(getFile(path, username), LinkOption.NOFOLLOW_LINKS);
     }
 
     public Path getTmpFile(String filename) {
@@ -286,34 +342,38 @@ public class FileDiskStorageService {
         return FOLDER + path + File.separator + filename;
     }
 
-    private String getFileName(String path, String fileName) {
+    private String getAvailableFileName(Path directory, String fileName) {
+        Path requested = Paths.get(fileName);
+        if (requested.isAbsolute() || requested.getNameCount() != 1 || fileName.equals(".") || fileName.equals("..")) {
+            throw new IllegalArgumentException("Invalid filename");
+        }
         String extension = FilenameUtils.getExtension(fileName);
         String tempFileName = fileName;
-        boolean fileExist = isFileWithTheName(fileName, path);
+        boolean fileExist = Files.exists(directory.resolve(fileName), LinkOption.NOFOLLOW_LINKS);
         int i = 1;
         while (fileExist) {
-            tempFileName = fileName.substring(0, fileName.indexOf(extension) - 1) + "(" + i++ + ")." + extension;
-            fileExist = isFileWithTheName(tempFileName, path);
+            String base = extension.isEmpty() ? fileName : fileName.substring(0, fileName.length() - extension.length() - 1);
+            tempFileName = base + "(" + i++ + ")" + (extension.isEmpty() ? "" : "." + extension);
+            fileExist = Files.exists(directory.resolve(tempFileName), LinkOption.NOFOLLOW_LINKS);
         }
 
         return tempFileName;
     }
 
-    private boolean isFileWithTheName(String fileName, String path) {
-        return new File(getDestination(fileName, path)).exists();
+    public void delete(String path, String filename) {
+        delete(path, filename, getCurrentUsername());
     }
 
-    public void delete(String path, String filename) {
+    public void delete(String path, String filename, String username) {
         if (filename == null || filename.isBlank() || ".".equals(filename) || "..".equals(filename) || "/".equals(filename)) {
             log.error("SAFETY GUARD: Refusing to delete with invalid filename: '{}' at path: '{}'", filename, path);
             throw new IllegalArgumentException("Refusing to delete with invalid filename: " + filename);
         }
-        String FOLDER = getStorageFolderPath(path);
-        path = FOLDER + File.separator + path.replaceAll(FOLDER, "");
-        Path targetPath = Paths.get(path, filename);
-        Path rootStorage = Paths.get(FOLDER).toAbsolutePath().normalize();
+        Path rootStorage = getUserRoot(Paths.get(getStorageFolderPath(path)).toAbsolutePath().normalize(), username);
+        Path targetPath = getUserDirectory(path, username).resolve(filename).normalize();
         Path normalizedTarget = targetPath.toAbsolutePath().normalize();
 
+        ensureInside(rootStorage, normalizedTarget);
         if (normalizedTarget.equals(rootStorage) || normalizedTarget.getNameCount() <= rootStorage.getNameCount()) {
             log.error("SAFETY GUARD: Refusing to delete storage root or parent directory: '{}'", normalizedTarget);
             throw new IllegalArgumentException("Refusing to delete storage root or parent directory: " + normalizedTarget);
@@ -381,8 +441,27 @@ public class FileDiskStorageService {
 //    }
 
     public void renameFile(Path source, String newName) {
+        renameFile(source, newName, getCurrentUsername());
+    }
+
+    public void renameFile(Path source, String newName, String username) {
+        Path requestedName = Paths.get(newName);
+        if (requestedName.isAbsolute() || requestedName.getNameCount() != 1
+                || ".".equals(newName) || "..".equals(newName)) {
+            throw new IllegalArgumentException("Invalid filename");
+        }
         try {
+            Path normalizedSource = source.toAbsolutePath().normalize();
+            boolean insideUserRoot = FOLDERS.stream()
+                    .map(folderMapping::get)
+                    .filter(Objects::nonNull)
+                    .map(folder -> getUserRoot(Paths.get(folder).toAbsolutePath().normalize(), username))
+                    .anyMatch(normalizedSource::startsWith);
+            if (!insideUserRoot) {
+                throw new IllegalArgumentException("Rename source is outside the storage owner's root");
+            }
             Path target = source.resolveSibling(newName);
+            ensureInside(normalizedSource.getParent(), target);
             Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
             log.info("Renamed: " + source + " -> " + target);
         } catch (IOException e) {
@@ -430,11 +509,36 @@ public class FileDiskStorageService {
     }
 
     public void moveFile(Path source, Path destination) {
+        moveFile(source, destination, getCurrentUsername());
+    }
+
+    public void moveFile(Path source, Path destination, String username) {
         try {
             if (Files.isDirectory(source)) {
                 // Copy then delete for cross-filesystem moves
                 copyFile(source, destination);
-                delete(source.getParent().toString(), source.getFileName().toString());
+                Path normalizedSource = source.toAbsolutePath().normalize();
+                boolean insideUserRoot = FOLDERS.stream()
+                        .map(folderMapping::get)
+                        .filter(Objects::nonNull)
+                        .map(folder -> getUserRoot(Paths.get(folder).toAbsolutePath().normalize(), username))
+                        .anyMatch(normalizedSource::startsWith);
+                if (!insideUserRoot) {
+                    throw new IllegalArgumentException("Move source is outside the storage owner's root");
+                }
+                Files.walkFileTree(normalizedSource, new SimpleFileVisitor<>() {
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                        Files.delete(file);
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
+                        Files.delete(dir);
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
             } else {
                 Files.createDirectories(destination.getParent());
                 Files.move(source, destination, StandardCopyOption.REPLACE_EXISTING);
@@ -447,9 +551,22 @@ public class FileDiskStorageService {
     }
 
     public void createEmptyDirectory(String path, String value) {
-        String FOLDER = getStorageFolderPath(path);
-        path = path.replaceAll(FOLDER, "");
-        File directory = new File(FOLDER + path + File.separator + value);
-        directory.mkdirs();
+        createEmptyDirectory(path, value, getCurrentUsername());
+    }
+
+    public void createEmptyDirectory(String path, String value, String username) {
+        Path requestedName = Paths.get(value);
+        if (requestedName.isAbsolute() || requestedName.getNameCount() != 1 || value.equals(".") || value.equals("..")) {
+            throw new IllegalArgumentException("Invalid directory name");
+        }
+        Path parent = getUserDirectory(path, username);
+        Path directory = parent.resolve(value).normalize();
+        Path userRoot = getUserRoot(Paths.get(getStorageFolderPath(path)).toAbsolutePath().normalize(), username);
+        ensureInside(userRoot, directory);
+        try {
+            Files.createDirectories(directory);
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to create directory", e);
+        }
     }
 }

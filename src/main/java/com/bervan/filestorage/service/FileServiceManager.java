@@ -8,6 +8,7 @@ import com.bervan.common.search.model.SearchResponse;
 import com.bervan.common.service.BaseService;
 import com.bervan.filestorage.model.FileDownloadException;
 import com.bervan.filestorage.model.Metadata;
+import com.bervan.filestorage.model.FileStoragePermission;
 import com.bervan.filestorage.policy.FileStoragePolicies;
 import com.bervan.filestorage.model.TrashConflictException;
 import com.bervan.filestorage.model.UploadResponse;
@@ -30,7 +31,6 @@ import java.util.*;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 @Service
@@ -41,14 +41,17 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     protected final SearchService searchService;
     private final FileStoragePolicies policies;
     private final FileZipImportService zipImportService;
-    private final FileDirectoryContents directoryContents;
+    private final FileStorageOwnerService ownerService;
+    private final FileZipExportService zipExportService;
+    private final FileStorageSizeService storageSizeService;
     private final JsonLogger log = JsonLogger.getLogger(getClass(), "file-storage");
 
     public FileServiceManager(FileDBStorageService fileDBStorageService, SearchService searchService,
                               FileDiskStorageService fileDiskStorageService, MetadataRepository repository,
                               LoadStorageAndIntegrateWithDB loadStorageAndIntegrateWithDB,
                               FileStoragePolicies policies, FileZipImportService zipImportService,
-                              FileDirectoryContents directoryContents) {
+                              FileStorageOwnerService ownerService,
+                              FileZipExportService zipExportService, FileStorageSizeService storageSizeService) {
         super(repository, searchService);
         this.fileDBStorageService = fileDBStorageService;
         this.fileDiskStorageService = fileDiskStorageService;
@@ -56,7 +59,9 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         this.loadStorageAndIntegrateWithDB = loadStorageAndIntegrateWithDB;
         this.policies = policies;
         this.zipImportService = zipImportService;
-        this.directoryContents = directoryContents;
+        this.ownerService = ownerService;
+        this.zipExportService = zipExportService;
+        this.storageSizeService = storageSizeService;
     }
 
 //    to be done once owners approach chosen
@@ -95,6 +100,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     @Transactional
     UploadResponse saveWithTrackingFilter(MultipartFile file, String description, String path,
                                                   boolean overwriteTrash, Predicate<Metadata> shouldTrack) {
+        requireWritablePath(path);
         log.info("FILE PATH SEPARATOR: " + File.separator);
         log.info("Saving file in DB and on a disk: " + path);
         UploadResponse uploadResponse = new UploadResponse();
@@ -122,7 +128,9 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
 
         // Check for collision with items in trash
         String cleanDestPath = path.endsWith(File.separator) ? path : path + File.separator;
-        List<Metadata> trashedItems = fileDBStorageService.loadByPathAndFilenameInTrash(cleanDestPath, filename);
+        UUID storageOwnerId = ownerService.currentUser().getId();
+        List<Metadata> trashedItems = fileDBStorageService.loadByPathAndFilenameInTrashForOwner(
+                cleanDestPath, filename, storageOwnerId);
         if (!trashedItems.isEmpty()) {
             if (!overwriteTrash) {
                 Metadata trashed = trashedItems.get(0);
@@ -172,6 +180,11 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         return fileDBStorageService.loadByPath(path).stream().filter(Metadata::isDirectory).collect(Collectors.toList());
     }
 
+    public List<Metadata> getDirectoriesInPath(String path, UUID storageOwnerId) {
+        return fileDBStorageService.loadByPathAndStorageOwner(path, storageOwnerId).stream()
+                .filter(Metadata::isDirectory).collect(Collectors.toList());
+    }
+
     public Optional<Metadata> getParent(Metadata metadata) {
         String path = metadata.getPath();
         if (path.endsWith("/")) {
@@ -216,12 +229,14 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     }
 
     public Metadata updateMetadata(Metadata data) {
+        ownerService.requireWritable(data);
         return fileDBStorageService.update(data);
     }
 
     @Override
     @Transactional
     public void delete(Metadata item) {
+        ownerService.requirePermission(item, FileStoragePermission.DELETE);
         log.info("Moving item to trash: {}{}", item.getPath(), item.getFilename());
         fileDBStorageService.moveToTrash(item);
     }
@@ -231,6 +246,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         if (item == null) {
             return;
         }
+        ownerService.requirePermission(item, FileStoragePermission.DELETE);
 
         // Additional safety check: ensure inTrash is strictly true (neither null nor false)
         if (!Boolean.TRUE.equals(item.isInTrash())) {
@@ -247,7 +263,8 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
             if (!p.startsWith("/")) p = "/" + p;
             if (!p.endsWith("/")) p = p + "/";
             String childPath = p + item.getFilename() + "/";
-            Set<Metadata> children = fileDBStorageService.loadAllByPathIncludingTrash(childPath);
+            UUID rootOwnerId = ownerService.rootOwnerId(item);
+            Set<Metadata> children = fileDBStorageService.loadAllByPathIncludingTrashForOwner(childPath, rootOwnerId);
             for (Metadata child : children) {
                 if (Boolean.TRUE.equals(child.isInTrash())) {
                     deletePermanently(child);
@@ -256,7 +273,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         }
         fileDBStorageService.deletePermanently(item);
         try {
-            fileDiskStorageService.delete(item.getPath(), item.getFilename());
+            fileDiskStorageService.delete(item.getPath(), item.getFilename(), ownerService.rootUsername(item));
         } catch (Exception e) {
             log.error("Could not delete file from storage: " + item.getFilename(), e);
         }
@@ -264,8 +281,10 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
 
     @Transactional
     public void restoreFromTrash(Metadata item) {
+        ownerService.requirePermission(item, FileStoragePermission.EDIT);
         log.info("Restoring item from trash: {}{}", item.getPath(), item.getFilename());
-        List<Metadata> active = fileDBStorageService.loadByPathAndFilename(item.getPath(), item.getFilename())
+        List<Metadata> active = fileDBStorageService.loadByPathAndFilenameForOwner(
+                        item.getPath(), item.getFilename(), ownerService.rootOwnerId(item))
                 .stream().filter(m -> !m.isInTrash()).toList();
         if (!active.isEmpty()) {
             throw new IllegalStateException("Cannot restore: an active item with name '" + item.getFilename() + "' already exists in " + item.getPath());
@@ -300,42 +319,81 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         return fileDBStorageService.loadByPath(path);
     }
 
+    public Set<Metadata> loadByPath(String path, UUID storageOwnerId) {
+        return fileDBStorageService.loadByPathAndStorageOwner(path, storageOwnerId);
+    }
+
     @Transactional
     public Metadata createEmptyDirectory(String path, String value) {
         log.debug("CREATING new empty directory: " + value + " in a path " + path);
+        requireWritablePath(path);
 
+        String username = ownerService.currentUser().getUsername();
         Metadata metadata = fileDBStorageService.createEmptyDirectory(path, value);
-        fileDiskStorageService.createEmptyDirectory(path, value);
+        fileDiskStorageService.createEmptyDirectory(path, value, username);
 
         log.debug("CREATED new empty directory: " + value + " in a path " + path);
 
         return metadata;
     }
 
+    private void requireWritablePath(String path) {
+        requireWritablePath(path, null);
+    }
+
+    // Checks write access to the destination folder before changing its contents.
+    private void requireWritablePath(String path, UUID expectedRootOwnerId) {
+        String normalized = path == null ? "/" : path.replace('\\', '/');
+        while (normalized.length() > 1 && normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        if (normalized.isBlank() || "/".equals(normalized)) {
+            if (expectedRootOwnerId != null) {
+                ownerService.requireWritablePath(path, Set.of(), expectedRootOwnerId);
+            }
+            return;
+        }
+
+        Set<Metadata> entries = new HashSet<>(fileDBStorageService.loadByPath(path));
+        int separator = normalized.lastIndexOf('/');
+        String directoryName = normalized.substring(separator + 1);
+        String parentPath = separator <= 0 ? "/" : normalized.substring(0, separator + 1);
+        entries.addAll(fileDBStorageService.loadByPathAndFilename(parentPath, directoryName)
+                .stream().filter(Metadata::isDirectory).toList());
+        ownerService.requireWritablePath(path, entries, expectedRootOwnerId);
+    }
+
     public Path getFile(UUID uuid) {
         try {
-            Metadata metadata = fileDBStorageService.loadById(uuid).get(0);
-            return fileDiskStorageService.getFile(metadata.getPath() + File.separator + metadata.getFilename());
+            Metadata metadata = getMetadata(uuid);
+            return getFile(metadata);
         } catch (Exception e) {
             throw new FileDownloadException("Cannot get file: " + uuid);
         }
     }
 
     public Metadata getMetadata(UUID uuid) {
-        return fileDBStorageService.loadById(uuid).get(0);
+        return fileDBStorageService.loadById(uuid).stream().findFirst()
+                .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("File is unavailable"));
     }
 
     public Path getFile(Metadata metadata) {
-        return fileDiskStorageService.getFile(metadata.getPath() + File.separator + metadata.getFilename());
+        if (!ownerService.hasOwnerAccess(metadata)) {
+            throw new org.springframework.security.access.AccessDeniedException("File is unavailable");
+        }
+        return fileDiskStorageService.getFile(metadata.getPath() + File.separator + metadata.getFilename(),
+                ownerService.rootUsername(metadata));
     }
 
     @Transactional
     public void renameFile(Metadata metadata, String newFilename) {
+        ownerService.requireWritable(metadata);
         String cleanPath = metadata.getPath();
         if (cleanPath != null && !cleanPath.endsWith(File.separator)) {
             cleanPath += File.separator;
         }
-        List<Metadata> existingInDb = fileDBStorageService.loadByPathAndFilename(cleanPath, newFilename)
+        List<Metadata> existingInDb = fileDBStorageService.loadByPathAndFilenameForOwner(
+                        cleanPath, newFilename, ownerService.rootOwnerId(metadata))
                 .stream().filter(m -> !Boolean.TRUE.equals(m.isInTrash()) && !m.getId().equals(metadata.getId()))
                 .toList();
         if (!existingInDb.isEmpty()) {
@@ -343,7 +401,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         }
 
         Path source = getFile(metadata);
-        fileDiskStorageService.renameFile(source, newFilename);
+        fileDiskStorageService.renameFile(source, newFilename, ownerService.rootUsername(metadata));
         String oldExtension = metadata.getExtension();
         metadata.setFilename(newFilename);
         metadata.setExtension(FilenameUtils.getExtension(newFilename));
@@ -361,6 +419,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     }
 
     public void updateFileContent(Metadata metadata, byte[] newContent) {
+        ownerService.requirePermission(metadata, FileStoragePermission.EDIT);
         Path file = getFile(metadata);
         fileDiskStorageService.overwriteFile(file, newContent);
         metadata.setModificationDate(LocalDateTime.now());
@@ -369,9 +428,11 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
 
     @Transactional
     public Metadata copyFileToPath(Metadata metadata, String destPath) {
+        ownerService.requirePermission(metadata, FileStoragePermission.READ);
+        requireWritablePath(destPath);
         Path source = getFile(metadata);
         String destFullPath = destPath + File.separator + metadata.getFilename();
-        Path destination = fileDiskStorageService.getFile(destFullPath);
+        Path destination = fileDiskStorageService.getFile(destFullPath, ownerService.currentUser().getUsername());
 
         fileDiskStorageService.copyFile(source, destination);
 
@@ -389,7 +450,8 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
             if (!destChildPath.endsWith("/")) destChildPath += "/";
             destChildPath += metadata.getFilename();
 
-            Set<Metadata> children = fileDBStorageService.loadByPath(srcChildPath);
+            Set<Metadata> children = fileDBStorageService.loadByPathAndStorageOwner(
+                    srcChildPath, ownerService.rootOwnerId(metadata));
             for (Metadata child : children) {
                 copyFileToPath(child, destChildPath);
             }
@@ -400,9 +462,17 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
 
     @Transactional
     public void moveFileToPath(Metadata metadata, String destPath) {
+        ownerService.requirePermission(metadata, FileStoragePermission.MOVE);
+        UUID rootOwnerId = ownerService.rootOwnerId(metadata);
+        requireWritablePath(destPath, rootOwnerId);
+        moveFileWithinRoot(metadata, destPath, rootOwnerId);
+    }
+
+    private void moveFileWithinRoot(Metadata metadata, String destPath, UUID rootOwnerId) {
+        ownerService.requirePermission(metadata, FileStoragePermission.MOVE);
         Path source = getFile(metadata);
         String destFullPath = destPath + File.separator + metadata.getFilename();
-        Path destination = fileDiskStorageService.getFile(destFullPath);
+        Path destination = fileDiskStorageService.getFile(destFullPath, ownerService.rootUsername(metadata));
 
         if (metadata.isDirectory()) {
             String srcChildPath = metadata.getPath();
@@ -413,20 +483,21 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
             if (!newChildPath.endsWith("/")) newChildPath += "/";
             newChildPath += metadata.getFilename();
 
-            Set<Metadata> children = fileDBStorageService.loadByPath(srcChildPath);
+            Set<Metadata> children = fileDBStorageService.loadByPathAndStorageOwner(
+                    srcChildPath, rootOwnerId);
             for (Metadata child : children) {
-                moveFileToPath(child, newChildPath);
+                moveFileWithinRoot(child, newChildPath, rootOwnerId);
             }
         }
 
-        fileDiskStorageService.moveFile(source, destination);
+        fileDiskStorageService.moveFile(source, destination, ownerService.rootUsername(metadata));
         metadata.setPath(destPath);
         metadata.setModificationDate(LocalDateTime.now());
-        updateMetadata(metadata);
+        fileDBStorageService.update(metadata);
     }
 
     public byte[] readFile(Metadata metadata) {
-        Path file = fileDiskStorageService.getFile(metadata.getPath() + File.separator + metadata.getFilename());
+        Path file = getFile(metadata);
         try {
             FileInputStream fis = new FileInputStream(file.toFile());
             return fis.readAllBytes();
@@ -437,129 +508,11 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     }
 
     public void addFilesToZip(List<UUID> ids, ZipOutputStream zos) {
-        for (UUID id : ids) {
-            try {
-                Metadata m = getMetadata(id);
-                if (m.isDirectory()) {
-                    addFolderToZip(m, m.getFilename(), zos);
-                } else {
-                    addFileToZip(m, m.getFilename(), zos);
-                }
-            } catch (Exception e) {
-                log.warn("Failed to get top-level metadata or process zip entry for ID: " + id, e);
-            }
-        }
-    }
-
-    private void addFolderToZip(Metadata folder, String basePathInZip, ZipOutputStream zos) throws IOException {
-        // Add an entry for the directory itself (ensures empty dirs are preserved)
-        String dirEntryName = basePathInZip.endsWith("/") ? basePathInZip : basePathInZip + "/";
-        zos.putNextEntry(new ZipEntry(dirEntryName));
-        zos.closeEntry();
-        zos.flush();
-
-        String p = folder.getPath() != null ? folder.getPath() : "/";
-        String sep = "/".equals(p) ? "" : "/";
-        if (p.endsWith("/")) {
-            sep = "";
-        }
-        String childPath = p + sep + folder.getFilename();
-
-        // Load immediate children and recurse
-        List<Metadata> children = directoryContents.load(childPath + "/");
-        if (children.isEmpty()) {
-            return;
-        }
-
-        for (Metadata child : children) {
-            String entryName = dirEntryName + child.getFilename();
-            try {
-                if (child.isDirectory()) {
-                    addFolderToZip(child, entryName, zos);
-                } else {
-                    addFileToZip(child, entryName, zos);
-                }
-            } catch (Exception e) {
-                log.warn("Failed to add child to zip: " + entryName, e);
-            }
-        }
-    }
-
-    private void addFileToZip(Metadata fileMeta, String entryName, ZipOutputStream zos) throws IOException {
-        Path file = getFile(fileMeta);
-        if (java.nio.file.Files.exists(file) && java.nio.file.Files.isRegularFile(file)) {
-            zos.putNextEntry(new ZipEntry(entryName));
-            java.nio.file.Files.copy(file, zos);
-            zos.closeEntry();
-            zos.flush();
-        } else {
-            log.warn("File does not exist or is not a regular file on disk: " + (file != null ? file.toString() : "null") + " for metadata: " + fileMeta.getFilename());
-        }
+        zipExportService.addFilesToZip(ids, zos);
     }
 
     @Transactional
     public Long calculateAndUpdateFolderSize(UUID folderId) {
-        Metadata folder = getMetadata(folderId);
-        if (folder == null) {
-            throw new IllegalArgumentException("Folder not found: " + folderId);
-        }
-        if (!folder.isDirectory()) {
-            return folder.getFileSize() != null ? folder.getFileSize() : 0L;
-        }
-
-        long totalSize = calculateDirectorySizeRecursive(folder);
-        folder.setFileSize(totalSize);
-        updateMetadata(folder);
-        return totalSize;
-    }
-
-    private long calculateDirectorySizeRecursive(Metadata folder) {
-        String p = folder.getPath() != null ? folder.getPath() : "/";
-        String sep = "/".equals(p) ? "" : "/";
-        if (p.endsWith("/")) {
-            sep = "";
-        }
-        String childPath = p + sep + folder.getFilename() + "/";
-
-        List<Metadata> children;
-        try {
-            children = directoryContents.load(childPath);
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException("Cannot calculate directory size: " + childPath, e);
-        }
-        if (children.isEmpty()) {
-            return 0L;
-        }
-
-        long totalSum = 0L;
-        for (Metadata child : children) {
-            if (child.isDirectory()) {
-                // Recursively compute subfolder size and persist it
-                long subFolderSize = calculateDirectorySizeRecursive(child);
-                child.setFileSize(subFolderSize);
-                updateMetadata(child);
-                totalSum += subFolderSize;
-            } else {
-                long size = (child.getFileSize() != null && child.getFileSize() > 0)
-                        ? child.getFileSize()
-                        : 0L;
-
-                // Fallback to disk if fileSize is not set in DB
-                if (size == 0L) {
-                    try {
-                        Path file = getFile(child);
-                        if (java.nio.file.Files.exists(file) && java.nio.file.Files.isRegularFile(file)) {
-                            size = java.nio.file.Files.size(file);
-                            child.setFileSize(size);
-                            if (child.getId() != null) updateMetadata(child);
-                        }
-                    } catch (Exception e) {
-                        log.warn("Could not determine file size from disk for: " + child.getFilename(), e);
-                    }
-                }
-                totalSum += size;
-            }
-        }
-        return totalSum;
+        return storageSizeService.calculateAndUpdateFolderSize(folderId);
     }
 }

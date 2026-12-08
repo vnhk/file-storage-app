@@ -11,9 +11,11 @@ Web-based file management system with dual storage: files on disk + metadata in 
 
 #### Metadata
 - `id: UUID`, `filename: String`, `path: String`, `isDirectory: boolean`
-- `extension: String`, `createDate`, `modificationDate`, `userName: String`
+- `extension: String`, `createDate`, `modificationDate`
+- `storageOwner: User` identifies the immutable primary disk root owner; its physical folder is `<configured storage root>/<username>/` while metadata paths remain logical paths such as `/Documents/`.
+- `owners` includes the primary `storageOwner` and users explicitly granted access. The primary owner is always added to this collection when metadata is saved.
 - `description: String` (max 2000), `fileSize: Long`
-- Unique constraint on (path, filename)
+- Unique constraint on (storageOwner, path, filename), allowing the same logical path in different user roots.
 - Extends `BervanOwnedBaseEntity`
 
 ### Services
@@ -31,6 +33,17 @@ Web-based file management system with dual storage: files on disk + metadata in 
 - Config: `file.service.storage.folders`, `file.service.folder.automapping`, `file.service.storage.folders.mapping`
 - Auto-mapping routes paths to different storage folders (e.g., `/Movies/*` → `/mnt/movies`)
 - Handles filename conflicts by appending `(1)`, `(2)`, etc.
+- Metadata-backed reads, edits, moves, and deletes resolve the physical root from `Metadata.storageOwner`, never from the logged-in user.
+- Unscoped new uploads use the authenticated user as the new metadata's primary storage owner.
+
+#### Explicit sharing permissions
+- `POST /api/files/{id}/shares/{username}` grants read-only access to an item; for a folder it grants access recursively to active descendants.
+- `PUT /api/files/{id}/permissions/{username}` accepts `{ "read": true, "edit": false, "delete": false, "move": false }` and replaces that user's rights recursively for a folder.
+- `GET /api/files/{id}/permissions` lists rights on the selected item; `DELETE /api/files/{id}/shares/{username}` revokes them recursively.
+- Only the primary storage owner can manage access. `owners` remains a compatibility index; `MetadataAccessGrant` is authoritative for each permission.
+- Shared rows remain at their existing logical paths. `MetadataDto` includes the primary storage owner, and `GET /api/files?path=...&storageOwnerId=...` can disambiguate identical paths across roots.
+- `storageOwner` stays fixed through the API. Other users receive only the individual read/edit/delete/move rights granted to them.
+- Hibernate `ddl-auto=update` creates the `storage_owner_id` column, owner-scoped unique key, and `MetadataAccessGrant` table at startup. Synchronization loads metadata for the current storage owner plus unassigned legacy records, assigns the current owner to those records, and matches them with disk files. Run `src/main/resources/sql/metadata-storage-owner-migration.sql` once after Hibernate's schema update to remove the old global unique index.
 
 #### FileDBStorageService (Database)
 - Store/update/delete metadata, batch operations

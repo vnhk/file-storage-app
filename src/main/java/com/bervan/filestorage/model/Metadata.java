@@ -2,6 +2,7 @@ package com.bervan.filestorage.model;
 
 import com.bervan.common.model.BervanOwnedBaseEntity;
 import com.bervan.common.model.PersistableTableOwnedData;
+import com.bervan.common.user.User;
 import com.bervan.history.model.AbstractBaseHistoryEntity;
 import jakarta.persistence.*;
 import jakarta.validation.constraints.Size;
@@ -17,8 +18,8 @@ import java.util.UUID;
 @Inheritance(strategy = InheritanceType.TABLE_PER_CLASS)
 @Table(
         name = "Metadata",
-        uniqueConstraints =
-        @UniqueConstraint(columnNames = {"path", "filename"})
+        uniqueConstraints = @UniqueConstraint(name = "uk_metadata_storage_owner_path_filename",
+                columnNames = {"storage_owner_id", "path", "filename"})
 )
 @EqualsAndHashCode(callSuper = false)//intentional false
 public class Metadata extends BervanOwnedBaseEntity<UUID> implements PersistableTableOwnedData<UUID> {
@@ -26,10 +27,12 @@ public class Metadata extends BervanOwnedBaseEntity<UUID> implements Persistable
     private UUID id;
     private String filename;
     private String path;
+    @ManyToOne(fetch = FetchType.EAGER)
+    @JoinColumn(name = "storage_owner_id")
+    private User storageOwner;
     private boolean isDirectory;
     private String extension;
     private LocalDateTime createDate;
-    private String userName;
     @Size(max = 2000)
     private String description;
     private LocalDateTime modificationDate;
@@ -71,6 +74,14 @@ public class Metadata extends BervanOwnedBaseEntity<UUID> implements Persistable
         this.path = path;
     }
 
+    public User getStorageOwner() {
+        return storageOwner;
+    }
+
+    public void setStorageOwner(User storageOwner) {
+        this.storageOwner = storageOwner;
+    }
+
     public boolean isDirectory() {
         return isDirectory;
     }
@@ -101,14 +112,6 @@ public class Metadata extends BervanOwnedBaseEntity<UUID> implements Persistable
 
     public void setCreateDate(LocalDateTime createDate) {
         this.createDate = createDate;
-    }
-
-    public String getUserName() {
-        return userName;
-    }
-
-    public void setUserName(String userName) {
-        this.userName = userName;
     }
 
     @Override

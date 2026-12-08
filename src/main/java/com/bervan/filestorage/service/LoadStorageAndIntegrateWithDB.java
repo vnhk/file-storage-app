@@ -1,5 +1,6 @@
 package com.bervan.filestorage.service;
 
+import com.bervan.common.user.User;
 import com.bervan.filestorage.policy.FileStoragePolicies;
 import com.bervan.filestorage.model.Metadata;
 import com.bervan.logging.JsonLogger;
@@ -13,11 +14,14 @@ public class LoadStorageAndIntegrateWithDB {
     private final FileDBStorageService fileDBStorageService;
     private final FileDiskStorageService fileDiskStorageService;
     private final FileStoragePolicies policies;
+    private final FileStorageOwnerService ownerService;
 
-    public LoadStorageAndIntegrateWithDB(FileDBStorageService fileDBStorageService, FileDiskStorageService fileDiskStorageService, FileStoragePolicies policies) {
+    public LoadStorageAndIntegrateWithDB(FileDBStorageService fileDBStorageService, FileDiskStorageService fileDiskStorageService,
+                                         FileStoragePolicies policies, FileStorageOwnerService ownerService) {
         this.fileDBStorageService = fileDBStorageService;
         this.fileDiskStorageService = fileDiskStorageService;
         this.policies = policies;
+        this.ownerService = ownerService;
     }
 
     public void synchronizeStorageWithDB(String directory) {
@@ -31,7 +35,12 @@ public class LoadStorageAndIntegrateWithDB {
         }
         directory = java.nio.file.Path.of(directory).normalize().toString().replace('\\', '/');
         if (!directory.endsWith("/")) directory += "/";
-        List<Metadata> allFilesInFolder = fileDiskStorageService.getAllFilesInFolder(directory);
+        User rootOwner = ownerService.currentUser();
+        List<Metadata> allFilesInFolder = fileDiskStorageService.getAllFilesInFolder(directory, rootOwner.getUsername());
+        allFilesInFolder.forEach(metadata -> {
+            metadata.setStorageOwner(rootOwner);
+            metadata.addOwner(rootOwner);
+        });
 
         long count = allFilesInFolder.stream().filter(e -> e.getPath().isEmpty()).count();
         if (count != 0) {
@@ -50,13 +59,22 @@ public class LoadStorageAndIntegrateWithDB {
         }
 
         var shouldTrack = policies.trackingFilter(allFilesInFolder);
-        Set<Metadata> dbFiles = fileDBStorageService.loadAllByPathPrefix(directory);
+        Set<Metadata> dbFiles = fileDBStorageService.loadAllByPathPrefixForOwnerOrUnassigned(directory, rootOwner.getId());
         Set<String> filesPresentInDBAndFolder = new HashSet<>();
 
         List<Metadata> metadataExcludedByPolicy = new ArrayList<>();
         List<Metadata> metadataMissingOnDisk = new ArrayList<>();
         List<Metadata> toUpdate = new ArrayList<>();
         for (Metadata dbFile : dbFiles) {
+            boolean ownerChanged = false;
+            if (dbFile.getStorageOwner() == null) {
+                dbFile.setStorageOwner(rootOwner);
+                ownerChanged = true;
+            }
+            if (dbFile.getOwners().stream().noneMatch(owner -> rootOwner.getId().equals(owner.getId()))) {
+                dbFile.addOwner(rootOwner);
+                ownerChanged = true;
+            }
             String key = dbFile.getPath() + "|" + dbFile.getFilename();
             if (!shouldTrack.test(dbFile)) {
                 metadataExcludedByPolicy.add(dbFile);
@@ -66,7 +84,8 @@ public class LoadStorageAndIntegrateWithDB {
             if (allFilesInFolderMap.containsKey(key)) {
                 filesPresentInDBAndFolder.add(key);
                 Metadata diskFile = allFilesInFolderMap.get(key);
-                boolean changed = dbFile.isInTrash()
+                boolean changed = ownerChanged
+                        || dbFile.isInTrash()
                         || dbFile.isDirectory() != diskFile.isDirectory()
                         || !Objects.equals(dbFile.getExtension(), diskFile.getExtension())
                         || !Objects.equals(dbFile.getCreateDate(), diskFile.getCreateDate())

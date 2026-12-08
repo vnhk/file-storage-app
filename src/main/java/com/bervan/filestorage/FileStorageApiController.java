@@ -1,6 +1,8 @@
 package com.bervan.filestorage;
 
 import com.bervan.filestorage.dto.MoveFilesRequest;
+import com.bervan.filestorage.dto.FileStoragePermissionRequest;
+import com.bervan.filestorage.dto.FileStoragePermissionDto;
 import com.bervan.filestorage.dto.TrashConflictResponse;
 import com.bervan.filestorage.model.Metadata;
 import com.bervan.filestorage.policy.FileStoragePolicies;
@@ -9,6 +11,7 @@ import com.bervan.filestorage.model.TrashZipConflictException;
 import com.bervan.filestorage.service.FileEncryptionService;
 import com.bervan.filestorage.service.FileServiceManager;
 import com.bervan.filestorage.service.FileStorageApiHelper;
+import com.bervan.filestorage.service.FileStorageSharingService;
 import com.bervan.filestorage.service.LoadStorageAndIntegrateWithDB;
 import com.bervan.logging.JsonLogger;
 import jakarta.annotation.security.PermitAll;
@@ -19,6 +22,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
@@ -51,21 +55,56 @@ public class FileStorageApiController {
     private final FileEncryptionService fileEncryptionService;
     private final LoadStorageAndIntegrateWithDB loadStorageAndIntegrateWithDB;
     private final FileStorageApiHelper fileStorageApiHelper;
+    private final FileStorageSharingService sharingService;
 
     public FileStorageApiController(FileServiceManager fileServiceManager,
                                     FileEncryptionService fileEncryptionService,
                                     LoadStorageAndIntegrateWithDB loadStorageAndIntegrateWithDB,
-                                    FileStorageApiHelper fileStorageApiHelper, FileStoragePolicies policies) {
+                                    FileStorageApiHelper fileStorageApiHelper, FileStoragePolicies policies,
+                                    FileStorageSharingService sharingService) {
         this.fileServiceManager = fileServiceManager;
         this.fileEncryptionService = fileEncryptionService;
         this.loadStorageAndIntegrateWithDB = loadStorageAndIntegrateWithDB;
         this.fileStorageApiHelper = fileStorageApiHelper;
         this.policies = policies;
+        this.sharingService = sharingService;
+    }
+
+    @PostMapping("/{id}/shares/{username}")
+    public ResponseEntity<Void> grantReadOnlyAccess(@PathVariable UUID id, @PathVariable String username) {
+        sharingService.grantReadOnly(fileServiceManager.getMetadata(id), username);
+        return ResponseEntity.noContent().build();
+    }
+
+    @DeleteMapping("/{id}/shares/{username}")
+    public ResponseEntity<Void> revokeReadOnlyAccess(@PathVariable UUID id, @PathVariable String username) {
+        sharingService.revokeReadOnly(fileServiceManager.getMetadata(id), username);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PutMapping("/{id}/permissions/{username}")
+    public ResponseEntity<Void> setPermissions(@PathVariable UUID id, @PathVariable String username,
+                                               @RequestBody FileStoragePermissionRequest permissions) {
+        sharingService.grant(fileServiceManager.getMetadata(id), username, permissions);
+        return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping("/{id}/permissions")
+    public ResponseEntity<List<FileStoragePermissionDto>> listPermissions(@PathVariable UUID id) {
+        return ResponseEntity.ok(sharingService.list(fileServiceManager.getMetadata(id)));
+    }
+
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<Void> handleAccessDenied() {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
     }
 
     @GetMapping
-    public ResponseEntity<List<MetadataDto>> list(@RequestParam(defaultValue = "/") String path) {
-        Set<Metadata> items = fileServiceManager.loadByPath(path);
+    public ResponseEntity<List<MetadataDto>> list(@RequestParam(defaultValue = "/") String path,
+                                                  @RequestParam(required = false) UUID storageOwnerId) {
+        Set<Metadata> items = storageOwnerId == null
+                ? fileServiceManager.loadByPath(path)
+                : fileServiceManager.loadByPath(path, storageOwnerId);
         List<MetadataDto> result = items.stream()
                 .sorted(Comparator.comparing(Metadata::isDirectory).reversed()
                         .thenComparing(m -> m.getFilename().toLowerCase()))
@@ -112,6 +151,8 @@ public class FileStorageApiController {
                         e.getMessage()
                 );
                 return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+            } catch (AccessDeniedException e) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
             } catch (Exception e) {
                 log.error("Failed to upload file", e);
                 return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -142,6 +183,8 @@ public class FileStorageApiController {
             return ResponseEntity.ok().build();
         } catch (IllegalStateException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to restore items from trash", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -165,6 +208,8 @@ public class FileStorageApiController {
         } catch (IllegalStateException e) {
             log.error("Safety guard triggered: " + e.getMessage());
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to permanently delete items", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -176,6 +221,8 @@ public class FileStorageApiController {
         try {
             fileServiceManager.emptyTrash();
             return ResponseEntity.ok().build();
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to empty trash", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -190,6 +237,8 @@ public class FileStorageApiController {
         try {
             Metadata dir = fileServiceManager.createEmptyDirectory(path, name);
             return ResponseEntity.ok(MetadataDto.from(dir));
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to create folder", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -202,6 +251,8 @@ public class FileStorageApiController {
             Metadata m = fileServiceManager.getMetadata(id);
             fileServiceManager.delete(m);
             return ResponseEntity.ok().build();
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to delete item: " + id, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -214,6 +265,8 @@ public class FileStorageApiController {
             Metadata m = fileServiceManager.getMetadata(id);
             fileServiceManager.renameFile(m, name);
             return ResponseEntity.ok().build();
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to rename item: " + id, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -235,6 +288,8 @@ public class FileStorageApiController {
                 }
             }
             return ResponseEntity.ok().build();
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to move items", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -242,8 +297,11 @@ public class FileStorageApiController {
     }
 
     @GetMapping("/directories")
-    public ResponseEntity<List<MetadataDto>> listDirectories(@RequestParam(defaultValue = "/") String path) {
-        List<Metadata> dirs = fileServiceManager.getDirectoriesInPath(path);
+    public ResponseEntity<List<MetadataDto>> listDirectories(@RequestParam(defaultValue = "/") String path,
+                                                               @RequestParam(required = false) UUID storageOwnerId) {
+        List<Metadata> dirs = storageOwnerId == null
+                ? fileServiceManager.getDirectoriesInPath(path)
+                : fileServiceManager.getDirectoriesInPath(path, storageOwnerId);
         return ResponseEntity.ok(dirs.stream().map(MetadataDto::from).collect(Collectors.toList()));
     }
 
@@ -252,6 +310,8 @@ public class FileStorageApiController {
         try {
             Long totalSize = fileServiceManager.calculateAndUpdateFolderSize(id);
             return ResponseEntity.ok(totalSize);
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to calculate folder size for: " + id, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -282,6 +342,8 @@ public class FileStorageApiController {
             Metadata m = fileServiceManager.getMetadata(id);
             fileServiceManager.updateFileContent(m, content.getBytes(StandardCharsets.UTF_8));
             return ResponseEntity.ok().build();
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
             log.error("Failed to update file content: " + id, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();

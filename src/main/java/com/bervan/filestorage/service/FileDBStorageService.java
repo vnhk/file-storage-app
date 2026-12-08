@@ -1,6 +1,7 @@
 package com.bervan.filestorage.service;
 
 import com.bervan.filestorage.model.Metadata;
+import com.bervan.common.user.User;
 import com.bervan.filestorage.repository.MetadataRepository;
 import com.bervan.logging.JsonLogger;
 import jakarta.transaction.Transactional;
@@ -14,17 +15,21 @@ import java.util.*;
 public class FileDBStorageService {
     private final JsonLogger log = JsonLogger.getLogger(getClass(), "file-storage");
     private final MetadataRepository fileEntityRepository;
+    private final FileStorageOwnerService ownerService;
 
-    public FileDBStorageService(MetadataRepository fileEntityRepository) {
+    public FileDBStorageService(MetadataRepository fileEntityRepository, FileStorageOwnerService ownerService) {
         this.fileEntityRepository = fileEntityRepository;
+        this.ownerService = ownerService;
     }
 
     public Metadata store(LocalDateTime createDate, String path, String originalFilename, String description,
                           String extension, boolean isDirectory) {
+        User rootOwner = ownerService.currentUser();
         Metadata fileEntity = new Metadata();
+        fileEntity.setStorageOwner(rootOwner);
+        fileEntity.addOwner(rootOwner);
         fileEntity.setCreateDate(createDate);
         fileEntity.setFilename(originalFilename);
-        fileEntity.setUserName("tmpUser");
         fileEntity.setDescription(description);
         if (!path.endsWith(File.separator)) {
             path += File.separator;
@@ -38,7 +43,15 @@ public class FileDBStorageService {
 
     public Metadata store(Metadata metadata) {
         try {
-            return store(LocalDateTime.now(), metadata.getPath(), metadata.getFilename(), metadata.getDescription(), metadata.getExtension(), metadata.isDirectory());
+            if (metadata.getStorageOwner() == null) {
+                metadata.setStorageOwner(ownerService.resolveRootOwner(metadata));
+            }
+            ownerService.ensurePrimaryOwnerInOwners(metadata, metadata.getStorageOwner());
+            if (metadata.getCreateDate() == null) metadata.setCreateDate(LocalDateTime.now());
+            if (metadata.getPath() != null && !metadata.getPath().endsWith(File.separator)) {
+                metadata.setPath(metadata.getPath() + File.separator);
+            }
+            return fileEntityRepository.save(metadata);
         } catch (Exception e) {
             log.error("File is not saved:", e.getMessage());
         }
@@ -62,6 +75,11 @@ public class FileDBStorageService {
 
     public void deletePermanently(Metadata metadata) {
         if (metadata == null) return;
+        deletePermanently(metadata, ownerService.rootOwnerId(metadata));
+    }
+
+    public void deletePermanently(Metadata metadata, UUID ownerId) {
+        if (metadata == null) return;
 
         // Additional safety check: ensure inTrash is strictly true
         if (!Boolean.TRUE.equals(metadata.isInTrash())) {
@@ -74,9 +92,9 @@ public class FileDBStorageService {
         if (metadata.isDirectory()) {
             String childPath = getDirectoryChildPath(metadata);
             log.info("Permanently deleting metadata directory contents: {}", childPath);
-            Set<Metadata> metadatas = loadAllByPathIncludingTrash(childPath);
+            Set<Metadata> metadatas = loadAllByPathIncludingTrashForOwner(childPath, ownerId);
             for (Metadata m : metadatas) {
-                deletePermanently(m);
+                deletePermanently(m, ownerId);
             }
         }
         fileEntityRepository.delete(metadata);
@@ -88,13 +106,18 @@ public class FileDBStorageService {
 
     public void moveToTrash(Metadata metadata) {
         if (metadata == null) return;
+        moveToTrash(metadata, ownerService.rootOwnerId(metadata));
+    }
+
+    public void moveToTrash(Metadata metadata, UUID ownerId) {
+        if (metadata == null) return;
         log.info("Moving metadata to trash: {}{}", metadata.getPath(), metadata.getFilename());
         if (metadata.isDirectory()) {
             String childPath = getDirectoryChildPath(metadata);
             log.info("Moving metadata directory contents to trash: {}", childPath);
-            Set<Metadata> metadatas = loadAllByPathIncludingTrash(childPath);
+            Set<Metadata> metadatas = loadAllByPathIncludingTrashForOwner(childPath, ownerId);
             for (Metadata m : metadatas) {
-                moveToTrash(m);
+                moveToTrash(m, ownerId);
             }
         }
         metadata.setInTrash(true);
@@ -104,13 +127,18 @@ public class FileDBStorageService {
 
     public void restoreFromTrash(Metadata metadata) {
         if (metadata == null) return;
+        restoreFromTrash(metadata, ownerService.rootOwnerId(metadata));
+    }
+
+    public void restoreFromTrash(Metadata metadata, UUID ownerId) {
+        if (metadata == null) return;
         log.info("Restoring metadata from trash: {}{}", metadata.getPath(), metadata.getFilename());
         if (metadata.isDirectory()) {
             String childPath = getDirectoryChildPath(metadata);
             log.info("Restoring metadata directory contents from trash: {}", childPath);
-            Set<Metadata> metadatas = loadAllByPathIncludingTrash(childPath);
+            Set<Metadata> metadatas = loadAllByPathIncludingTrashForOwner(childPath, ownerId);
             for (Metadata m : metadatas) {
-                restoreFromTrash(m);
+                restoreFromTrash(m, ownerId);
             }
         }
         metadata.setInTrash(false);
@@ -119,27 +147,59 @@ public class FileDBStorageService {
     }
 
     public Set<Metadata> load() {
-        return new HashSet<>(fileEntityRepository.findAll());
+        return filterAccessible(fileEntityRepository.findAll());
     }
 
     public Set<Metadata> loadAllByPathPrefix(String path) {
-        return fileEntityRepository.findByPathStartingWith(path);
+        return filterAccessible(fileEntityRepository.findByPathStartingWith(path));
+    }
+
+    public Set<Metadata> loadAllByPathPrefixForOwner(String path, UUID ownerId) {
+        return filterDirectOwner(fileEntityRepository.findByPathStartingWith(path), ownerId);
+    }
+
+    public Set<Metadata> loadAllByPathPrefixForOwnerOrUnassigned(String path, UUID ownerId) {
+        return fileEntityRepository.findByPathStartingWith(path).stream()
+                .filter(metadata -> metadata.getStorageOwner() == null
+                        || ownerId.equals(metadata.getStorageOwner().getId()))
+                .collect(java.util.stream.Collectors.toSet());
     }
 
     public Set<Metadata> loadByPath(String path) {
-        return fileEntityRepository.findByPathAndInTrashFalse(path);
+        return filterAccessible(fileEntityRepository.findByPathAndInTrashFalse(path));
+    }
+
+    public Set<Metadata> loadByPathAndStorageOwner(String path, UUID storageOwnerId) {
+        return filterAccessible(fileEntityRepository.findByPathAndInTrashFalse(path)).stream()
+                .filter(metadata -> storageOwnerId.equals(ownerService.rootOwnerId(metadata)))
+                .collect(java.util.stream.Collectors.toSet());
+    }
+
+    public Set<Metadata> loadByPathForOwner(String path, UUID ownerId) {
+        return filterDirectOwner(fileEntityRepository.findByPathAndInTrashFalse(path), ownerId);
     }
 
     public Set<Metadata> loadAllByPathIncludingTrash(String path) {
-        return fileEntityRepository.findByPath(path);
+        return filterAccessible(fileEntityRepository.findByPath(path));
+    }
+
+    public Set<Metadata> loadAllByPathIncludingTrashForOwner(String path, UUID ownerId) {
+        return filterDirectOwner(fileEntityRepository.findByPath(path), ownerId);
     }
 
     public Set<Metadata> loadTrash() {
-        return fileEntityRepository.findByInTrashTrue();
+        return fileEntityRepository.findByInTrashTrue().stream().filter(ownerService::isRootOwner)
+                .collect(java.util.stream.Collectors.toSet());
     }
 
     public List<Metadata> loadByPathAndFilenameInTrash(String path, String filename) {
-        return fileEntityRepository.findByPathAndFilenameAndInTrashTrue(path, filename);
+        return new ArrayList<>(filterAccessible(
+                fileEntityRepository.findByPathAndFilenameAndInTrashTrue(path, filename)));
+    }
+
+    public List<Metadata> loadByPathAndFilenameInTrashForOwner(String path, String filename, UUID ownerId) {
+        return new ArrayList<>(filterDirectOwner(
+                fileEntityRepository.findByPathAndFilenameAndInTrashTrue(path, filename), ownerId));
     }
 
     public List<Metadata> findExpiredTrash(LocalDateTime cutoff) {
@@ -148,7 +208,7 @@ public class FileDBStorageService {
 
     public List<Metadata> loadById(UUID id) {
         Optional<Metadata> byId = fileEntityRepository.findById(id);
-        if (byId.isPresent()) {
+        if (byId.isPresent() && ownerService.hasOwnerAccess(byId.get())) {
             List<Metadata> res = new ArrayList<>();
             res.add(byId.get());
             return res;
@@ -157,7 +217,42 @@ public class FileDBStorageService {
     }
 
     public List<Metadata> loadByPathAndFilename(String path, String filename) {
-        return fileEntityRepository.findByPathAndFilename(path, filename);
+        return new ArrayList<>(filterAccessible(fileEntityRepository.findByPathAndFilename(path, filename)));
+    }
+
+    public List<Metadata> loadByPathAndFilenameForOwner(String path, String filename, UUID ownerId) {
+        return new ArrayList<>(filterDirectOwner(fileEntityRepository.findByPathAndFilename(path, filename), ownerId));
+    }
+
+    private Set<Metadata> filterAccessible(Collection<Metadata> metadata) {
+        Set<Metadata> accessible = metadata.stream().filter(ownerService::hasOwnerAccess)
+                .collect(java.util.stream.Collectors.toSet());
+        for (Metadata item : accessible) {
+            try {
+                User previousStorageOwner = item.getStorageOwner();
+                boolean primaryOwnerWasListed = previousStorageOwner != null && item.getOwners().stream()
+                        .anyMatch(owner -> previousStorageOwner.getId().equals(owner.getId()));
+                User rootOwner = ownerService.resolveRootOwner(item);
+                ownerService.ensurePrimaryOwnerInOwners(item, rootOwner);
+                if (previousStorageOwner == null || !primaryOwnerWasListed) {
+                    fileEntityRepository.save(item);
+                }
+            } catch (IllegalStateException ignored) {
+                // Ambiguous legacy metadata remains visible to its listed users but requires an explicit owner migration.
+            }
+        }
+        return accessible;
+    }
+
+    private Set<Metadata> filterDirectOwner(Collection<Metadata> metadata, UUID ownerId) {
+        return metadata.stream().filter(item -> {
+                    try {
+                        return ownerId.equals(ownerService.rootOwnerId(item));
+                    } catch (RuntimeException e) {
+                        return false;
+                    }
+                })
+                .collect(java.util.stream.Collectors.toSet());
     }
 
     public Metadata createEmptyDirectory(String path, String value) {
@@ -168,6 +263,10 @@ public class FileDBStorageService {
         if (data == null || data.getId() == null) {
             throw new RuntimeException("Unable to update Metadata! Id is null!");
         }
+        if (data.getStorageOwner() == null) {
+            data.setStorageOwner(ownerService.resolveRootOwner(data));
+        }
+        ownerService.ensurePrimaryOwnerInOwners(data, data.getStorageOwner());
         return fileEntityRepository.save(data);
     }
 
@@ -198,8 +297,10 @@ public class FileDBStorageService {
 
     @Transactional
     public void insertBatch(List<Metadata> batch) {
+        User rootOwner = ownerService.currentUser();
         for (Metadata metadata : batch) {
-            metadata.setUserName("tmpUser");
+            metadata.setStorageOwner(rootOwner);
+            metadata.addOwner(rootOwner);
             fileEntityRepository.save(metadata);
         }
     }

@@ -21,6 +21,8 @@ public final class MetadataDto {
     private String modificationDate;
     private boolean inTrash;
     private String inTrashStartDate;
+    private String storageOwnerId;
+    private String storageOwnerUsername;
 
     public static MetadataDto from(Metadata m) {
         if (m == null) {
@@ -36,7 +38,10 @@ public final class MetadataDto {
                 m.isEncrypted(),
                 m.getModificationDate() != null ? m.getModificationDate().toString() : null,
                 m.isInTrash(),
-                m.getInTrashStartDate() != null ? m.getInTrashStartDate().toString() : null
+                m.getInTrashStartDate() != null ? m.getInTrashStartDate().toString() : null,
+                m.getStorageOwner() != null && m.getStorageOwner().getId() != null
+                        ? m.getStorageOwner().getId().toString() : null,
+                m.getStorageOwner() != null ? m.getStorageOwner().getUsername() : null
         );
     }
 }
