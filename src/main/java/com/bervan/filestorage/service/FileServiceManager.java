@@ -381,6 +381,11 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         if (!ownerService.hasOwnerAccess(metadata)) {
             throw new org.springframework.security.access.AccessDeniedException("File is unavailable");
         }
+        return getFileForAuthorizedDownload(metadata);
+    }
+
+    // Unlike getFile, this only resolves the owner path: stream-download has no user token, so its ticket must have checked access first.
+    Path getFileForAuthorizedDownload(Metadata metadata) {
         return fileDiskStorageService.getFile(metadata.getPath() + File.separator + metadata.getFilename(),
                 ownerService.rootUsername(metadata));
     }

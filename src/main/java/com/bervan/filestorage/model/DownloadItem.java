@@ -2,7 +2,6 @@ package com.bervan.filestorage.model;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-
 public class DownloadItem {
     private final Metadata metadata;
     private final Instant createdAt;

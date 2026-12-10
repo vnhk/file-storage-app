@@ -92,6 +92,8 @@ public class FileStorageApiHelper {
         log.info("CREATE STREAM DOWNLOAD START metadataUuid={}", metadataUuid);
         try {
             Metadata metadata = fileServiceManager.getMetadata(metadataUuid);
+            // Validate access while the authenticated request is active.
+            fileServiceManager.getFile(metadata);
             log.info("Metadata loaded id={}, filename={}, path={}, size={}, encrypted={}",
                     metadata.getId(), metadata.getFilename(), metadata.getPath(), metadata.getFileSize(), metadata.isEncrypted());
 
@@ -117,7 +119,7 @@ public class FileStorageApiHelper {
         }
 
         Metadata metadata = item.getMetadata();
-        Path file = fileServiceManager.getFile(metadata);
+        Path file = fileServiceManager.getFileForAuthorizedDownload(metadata);
         long fileSize = Files.size(file);
         String mimeType = guessMimeType(metadata.getFilename());
 
