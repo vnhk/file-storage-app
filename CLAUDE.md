@@ -47,6 +47,7 @@ Web-based file management system with dual storage: files on disk + metadata in 
 
 #### FileDBStorageService (Database)
 - Store/update/delete metadata, batch operations
+- `StartupMetadataLoader` reads active metadata by configured logical root without owner-access filtering, in ordered pages of 1000. It groups valid records by `storageOwner`, logs and skips rows without an owner or physical item, and never creates metadata during startup.
 
 #### LoadStorageAndIntegrateWithDB (Sync)
 - `synchronizeStorageWithDB(directory)` - synchronizes disk contents and metadata within a directory and its descendants; "/" covers all storage roots

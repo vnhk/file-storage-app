@@ -7,6 +7,8 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 
 public interface MetadataRepository extends BaseRepository<Metadata, UUID> {
     List<Metadata> findByPathAndFilename(String path, String filename);
@@ -14,6 +16,8 @@ public interface MetadataRepository extends BaseRepository<Metadata, UUID> {
     Set<Metadata> findByPath(String path);
 
     Set<Metadata> findByPathStartingWith(String path);
+
+    Page<Metadata> findByPathStartingWithAndInTrashFalse(String path, Pageable pageable);
 
     Set<Metadata> findByPathAndInTrashFalse(String path);
 
