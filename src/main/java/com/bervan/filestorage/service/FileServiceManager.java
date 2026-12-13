@@ -103,22 +103,27 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     }
 
     @Transactional
-    UploadResponse saveWithTrackingFilter(MultipartFile file, String description, String path,
-                                                  boolean overwriteTrash, Predicate<Metadata> shouldTrack) {
+    public UploadResponse saveWithTrackingFilter(MultipartFile file, String description, String path,
+                                                 boolean overwriteTrash, Predicate<Metadata> shouldTrack) {
         requireWritablePath(path);
         log.info("FILE PATH SEPARATOR: " + File.separator);
         log.info("Saving file in DB and on a disk: " + path);
         List<Metadata> createdMetadata = new ArrayList<>();
         UploadDestination destination = resolveUploadDestination(file, path, createdMetadata);
         var storageOwner = ownerService.currentUser();
-        DiskWriteRollback rollback = lockUploadDestination(destination, storageOwner);
-        UploadResponse response = new UploadResponse();
-        response.setCreateDate(LocalDateTime.now());
+        DiskWriteRollback rollback = null;
+        try {
+            rollback = lockUploadDestination(destination, storageOwner);
+            UploadResponse response = new UploadResponse();
+            response.setCreateDate(LocalDateTime.now());
 
-        String filename = resolveUploadFilename(destination, storageOwner.getId(), storageOwner.getUsername(), overwriteTrash, shouldTrack);
-        saveUploadedFile(file, description, destination, filename, storageOwner.getUsername(),
-                shouldTrack, createdMetadata, response, rollback);
-        return response;
+            String filename = resolveUploadFilename(destination, storageOwner.getId(), storageOwner.getUsername(), overwriteTrash, shouldTrack);
+            saveUploadedFile(file, description, destination, filename, storageOwner.getUsername(),
+                    shouldTrack, createdMetadata, response, rollback);
+            return response;
+        } finally {
+            if (rollback != null) rollback.releaseAfterMethodIfNeeded();
+        }
     }
 
     private UploadDestination resolveUploadDestination(MultipartFile file, String requestedPath, List<Metadata> createdMetadata) {
@@ -143,30 +148,36 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     private DiskWriteRollback lockUploadDestination(UploadDestination destination, User owner) {
         ReentrantLock lock = fileSaveLock(owner.getId(), destination.cleanPath());
         lock.lock();
-        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            lock.unlock();
-            throw new IllegalStateException("File save requires an active transaction");
-        }
-        DiskWriteRollback rollback = new DiskWriteRollback();
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCompletion(int status) {
-                try {
-                    if (status != STATUS_COMMITTED && rollback.filename != null) {
-                        try {
-                            fileDiskStorageService.delete(destination.path(), rollback.filename, owner.getUsername());
-                            log.info("Removed disk file after metadata transaction rollback: {}{}", destination.path(), rollback.filename);
-                        } catch (Exception cleanupError) {
-                            log.error("Failed to remove disk file after metadata transaction rollback: {}{}", destination.path(),
-                                    rollback.filename, cleanupError);
-                        }
-                    }
-                } finally {
-                    lock.unlock();
-                }
+        try {
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                return new DiskWriteRollback(lock, false);
             }
-        });
-        return rollback;
+            DiskWriteRollback rollback = new DiskWriteRollback(lock, true);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    try {
+                        if (status != STATUS_COMMITTED && rollback.filename != null) {
+                            try {
+                                fileDiskStorageService.delete(destination.path(), rollback.filename, owner.getUsername());
+                                log.info("Removed disk file after metadata transaction rollback: {}{}", destination.path(), rollback.filename);
+                            } catch (Exception cleanupError) {
+                                log.error("Failed to remove disk file after metadata transaction rollback: {}{}", destination.path(),
+                                        rollback.filename, cleanupError);
+                            }
+                        }
+                    } finally {
+                        rollback.release();
+                    }
+                }
+            });
+            return rollback;
+        } catch (RuntimeException | Error e) {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+            throw e;
+        }
     }
 
     private String resolveUploadFilename(UploadDestination destination, UUID ownerId, String username, boolean overwriteTrash,
@@ -234,7 +245,22 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     }
 
     private static class DiskWriteRollback {
+        private final ReentrantLock lock;
+        private final boolean releaseOnTransactionCompletion;
         private String filename;
+
+        private DiskWriteRollback(ReentrantLock lock, boolean releaseOnTransactionCompletion) {
+            this.lock = lock;
+            this.releaseOnTransactionCompletion = releaseOnTransactionCompletion;
+        }
+
+        private void releaseAfterMethodIfNeeded() {
+            if (!releaseOnTransactionCompletion) release();
+        }
+
+        private void release() {
+            lock.unlock();
+        }
     }
 
     private String findAvailableUploadName(String path, String cleanDestPath, String requestedName,
