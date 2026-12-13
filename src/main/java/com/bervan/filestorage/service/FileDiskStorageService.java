@@ -15,6 +15,8 @@ import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
@@ -97,15 +99,31 @@ public class FileDiskStorageService {
     public String store(MultipartFile file, String path, String fileName, String username) {
         Path destinationDirectory = getUserDirectory(path, username);
         log.info("Saving on a disk: {} in logical path: {} for owner: {}", fileName, path, username);
-        fileName = getAvailableFileName(destinationDirectory, fileName);
+        Path destination = destinationDirectory.resolve(fileName).normalize();
+        ensureInside(destinationDirectory, destination);
+        boolean created = false;
         try {
             Files.createDirectories(destinationDirectory);
-            Path destination = destinationDirectory.resolve(fileName).normalize();
-            ensureInside(destinationDirectory, destination);
-            file.transferTo(destination);
+            try (OutputStream output = Files.newOutputStream(destination, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                created = true;
+                try (InputStream input = file.getInputStream()) {
+                    input.transferTo(output);
+                }
+            }
             log.info("Saved on a disk {} for owner {} at {}", fileName, username, destination);
-        } catch (IOException e) {
-            log.error("Failed to store file", e);
+        } catch (IOException | RuntimeException e) {
+            if (created) {
+                try {
+                    Files.deleteIfExists(destination);
+                } catch (IOException cleanupError) {
+                    e.addSuppressed(cleanupError);
+                    log.error("Failed to clean up incomplete file {}", destination, cleanupError);
+                }
+            }
+            log.error("Failed to store file at {}", destination, e);
+            if (e instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
             throw new FileUploadException(e.getMessage());
         }
         return fileName;

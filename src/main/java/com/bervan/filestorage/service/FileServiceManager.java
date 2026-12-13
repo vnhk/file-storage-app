@@ -6,6 +6,7 @@ import com.bervan.common.search.SearchService;
 import com.bervan.common.search.model.SearchOperation;
 import com.bervan.common.search.model.SearchResponse;
 import com.bervan.common.service.BaseService;
+import com.bervan.common.user.User;
 import com.bervan.filestorage.model.FileDownloadException;
 import com.bervan.filestorage.model.Metadata;
 import com.bervan.filestorage.model.FileStoragePermission;
@@ -19,6 +20,8 @@ import jakarta.transaction.Transactional;
 import org.apache.commons.io.FilenameUtils;
 import org.springframework.security.access.prepost.PostFilter;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
@@ -30,11 +33,13 @@ import java.time.LocalDateTime;
 import java.util.*;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import java.util.zip.ZipOutputStream;
 
 @Service
 public class FileServiceManager extends BaseService<UUID, Metadata> {
+    private static final ReentrantLock[] FILE_SAVE_LOCKS = createFileSaveLocks();
     protected final FileDBStorageService fileDBStorageService;
     protected final FileDiskStorageService fileDiskStorageService;
     protected final LoadStorageAndIntegrateWithDB loadStorageAndIntegrateWithDB;
@@ -103,34 +108,75 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         requireWritablePath(path);
         log.info("FILE PATH SEPARATOR: " + File.separator);
         log.info("Saving file in DB and on a disk: " + path);
-        UploadResponse uploadResponse = new UploadResponse();
         List<Metadata> createdMetadata = new ArrayList<>();
+        UploadDestination destination = resolveUploadDestination(file, path, createdMetadata);
+        var storageOwner = ownerService.currentUser();
+        DiskWriteRollback rollback = lockUploadDestination(destination, storageOwner);
+        UploadResponse response = new UploadResponse();
+        response.setCreateDate(LocalDateTime.now());
 
+        String filename = resolveUploadFilename(destination, storageOwner.getId(), storageOwner.getUsername(), overwriteTrash, shouldTrack);
+        saveUploadedFile(file, description, destination, filename, storageOwner.getUsername(),
+                shouldTrack, createdMetadata, response, rollback);
+        return response;
+    }
+
+    private UploadDestination resolveUploadDestination(MultipartFile file, String requestedPath, List<Metadata> createdMetadata) {
         log.info("Building new destination path....");
         String[] pathParts = file.getOriginalFilename().split(Pattern.quote(File.separator));
-        List<Metadata> directoriesInPath = getDirectoriesInPath(path);
-        String newPath = path;
-        for (String pathPart : pathParts) {
-            if (pathPart.equals(pathParts[pathParts.length - 1])) {
-                break; //last is real filename
+        List<Metadata> directoriesInPath = getDirectoriesInPath(requestedPath);
+        String path = requestedPath;
+        for (int i = 0; i < pathParts.length - 1; i++) {
+            String directoryName = pathParts[i];
+            if (directoriesInPath.stream().noneMatch(directory -> directory.getFilename().equals(directoryName))) {
+                createdMetadata.add(createEmptyDirectory(path, directoryName));
             }
-
-            newPath += File.separator + pathPart;
-            if (directoriesInPath.stream().noneMatch(e -> e.getFilename().equals(pathPart))) {
-                Metadata emptyDirectory = createEmptyDirectory(path, pathPart);
-                createdMetadata.add(emptyDirectory);
-            }
-            path = newPath;
+            path += File.separator + directoryName;
         }
         String filename = pathParts[pathParts.length - 1];
-        log.info("New destination path: " + path);
-        log.info("Extracted filename: " + filename);
+        log.info("New destination path: {}", path);
+        log.info("Extracted filename: {}", filename);
+        String cleanPath = path.endsWith(File.separator) ? path : path + File.separator;
+        return new UploadDestination(path, cleanPath, filename);
+    }
 
-        // Check for collision with items in trash
-        String cleanDestPath = path.endsWith(File.separator) ? path : path + File.separator;
-        UUID storageOwnerId = ownerService.currentUser().getId();
-        List<Metadata> trashedItems = fileDBStorageService.loadByPathAndFilenameInTrashForOwner(
-                cleanDestPath, filename, storageOwnerId);
+    private DiskWriteRollback lockUploadDestination(UploadDestination destination, User owner) {
+        ReentrantLock lock = fileSaveLock(owner.getId(), destination.cleanPath());
+        lock.lock();
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            lock.unlock();
+            throw new IllegalStateException("File save requires an active transaction");
+        }
+        DiskWriteRollback rollback = new DiskWriteRollback();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                try {
+                    if (status != STATUS_COMMITTED && rollback.filename != null) {
+                        try {
+                            fileDiskStorageService.delete(destination.path(), rollback.filename, owner.getUsername());
+                            log.info("Removed disk file after metadata transaction rollback: {}{}", destination.path(), rollback.filename);
+                        } catch (Exception cleanupError) {
+                            log.error("Failed to remove disk file after metadata transaction rollback: {}{}", destination.path(),
+                                    rollback.filename, cleanupError);
+                        }
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            }
+        });
+        return rollback;
+    }
+
+    private String resolveUploadFilename(UploadDestination destination, UUID ownerId, String username, boolean overwriteTrash,
+                                         Predicate<Metadata> shouldTrack) {
+        ensureTrashConflictHandled(destination.cleanPath(), destination.filename(), ownerId, overwriteTrash);
+        return findAvailableUploadName(destination.path(), destination.cleanPath(), destination.filename(), ownerId, username, shouldTrack);
+    }
+
+    private void ensureTrashConflictHandled(String path, String filename, UUID ownerId, boolean overwriteTrash) {
+        List<Metadata> trashedItems = fileDBStorageService.loadByPathAndFilenameInTrashForOwner(path, filename, ownerId);
         if (!trashedItems.isEmpty()) {
             if (!overwriteTrash) {
                 Metadata trashed = trashedItems.get(0);
@@ -145,23 +191,33 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
                 fileDBStorageService.flushPendingChanges();
             }
         }
+    }
 
-        filename = fileDiskStorageService.store(file, path, filename);
-        LocalDateTime createDate = LocalDateTime.now();
-        uploadResponse.setCreateDate(createDate);
-
-        Metadata candidate = new Metadata(cleanDestPath, filename, FilenameUtils.getExtension(filename), createDate, false);
+    private void saveUploadedFile(MultipartFile file, String description, UploadDestination destination, String filename,
+                                  String username, Predicate<Metadata> shouldTrack,
+                                  List<Metadata> createdMetadata, UploadResponse response, DiskWriteRollback rollback) {
+        LocalDateTime createDate = response.getCreateDate();
+        Metadata candidate = new Metadata(destination.cleanPath(), filename, FilenameUtils.getExtension(filename), createDate, false);
         if (!shouldTrack.test(candidate)) {
-            uploadResponse.setMetadata(createdMetadata);
-            return uploadResponse;
+            fileDiskStorageService.store(file, destination.path(), filename, username);
+            rollback.filename = filename;
+            response.setMetadata(createdMetadata);
+            return;
         }
 
-        log.info("Saving metadata in database for file: " + filename + " and path: " + path);
-        Metadata stored = fileDBStorageService.store(createDate, path, filename, description, FilenameUtils.getExtension(filename), false);
+        log.info("Saving metadata in database for file: {} and path: {}", filename, destination.path());
+        Metadata stored = fileDBStorageService.store(createDate, destination.path(), filename, description,
+                FilenameUtils.getExtension(filename), false);
+        if (stored == null) {
+            throw new IllegalStateException("Metadata could not be saved for file: " + filename);
+        }
+        fileDBStorageService.flushPendingChanges();
+        fileDiskStorageService.store(file, destination.path(), filename, username);
+        rollback.filename = filename;
         long fileSize = file.getSize();
         if (fileSize <= 0) {
             try {
-                Path savedFile = fileDiskStorageService.getFile(path + File.separator + filename);
+                Path savedFile = fileDiskStorageService.getFile(destination.path() + File.separator + filename, username);
                 fileSize = Files.size(savedFile);
             } catch (Exception e) {
                 log.warn("Could not determine file size from disk for: " + filename);
@@ -169,10 +225,48 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         }
         stored.setFileSize(fileSize);
         fileDBStorageService.update(stored);
+        fileDBStorageService.flushPendingChanges();
         createdMetadata.add(stored);
-        uploadResponse.setMetadata(createdMetadata);
+        response.setMetadata(createdMetadata);
+    }
 
-        return uploadResponse;
+    private record UploadDestination(String path, String cleanPath, String filename) {
+    }
+
+    private static class DiskWriteRollback {
+        private String filename;
+    }
+
+    private String findAvailableUploadName(String path, String cleanDestPath, String requestedName,
+                                           UUID ownerId, String username, Predicate<Metadata> shouldTrack) {
+        Path requested = Path.of(requestedName);
+        if (requested.isAbsolute() || requested.getNameCount() != 1 || requestedName.equals(".") || requestedName.equals("..")) {
+            throw new IllegalArgumentException("Invalid filename");
+        }
+        String extension = FilenameUtils.getExtension(requestedName);
+        String base = extension.isEmpty() ? requestedName : requestedName.substring(0, requestedName.length() - extension.length() - 1);
+        for (int suffix = 0; ; suffix++) {
+            String candidateName = suffix == 0 ? requestedName : base + "(" + suffix + ")" + (extension.isEmpty() ? "" : "." + extension);
+            Metadata candidate = new Metadata(cleanDestPath, candidateName, FilenameUtils.getExtension(candidateName), LocalDateTime.now(), false);
+            boolean tracked = shouldTrack.test(candidate);
+            boolean diskExists = fileDiskStorageService.exists(path + File.separator + candidateName, username);
+            boolean metadataExists = tracked && !fileDBStorageService
+                    .loadByPathAndFilenameForOwner(cleanDestPath, candidateName, ownerId).isEmpty();
+            if (!diskExists && !metadataExists) {
+                return candidateName;
+            }
+        }
+    }
+
+    private static ReentrantLock fileSaveLock(UUID ownerId, String path) {
+        int hash = Objects.hash(ownerId, path);
+        return FILE_SAVE_LOCKS[Math.floorMod(hash, FILE_SAVE_LOCKS.length)];
+    }
+
+    private static ReentrantLock[] createFileSaveLocks() {
+        ReentrantLock[] locks = new ReentrantLock[256];
+        Arrays.setAll(locks, ignored -> new ReentrantLock());
+        return locks;
     }
 
     @PostFilter("(T(com.bervan.common.service.AuthService).hasAccess(filterObject.owners))")
