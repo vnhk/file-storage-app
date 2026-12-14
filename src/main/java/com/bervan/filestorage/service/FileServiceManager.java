@@ -486,7 +486,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     public Path getFile(UUID uuid) {
         try {
             Metadata metadata = getMetadata(uuid);
-            return getFile(metadata);
+            return getFile(metadata, true);
         } catch (Exception e) {
             throw new FileDownloadException("Cannot get file: " + uuid);
         }
@@ -497,10 +497,13 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
                 .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("File is unavailable"));
     }
 
-    public Path getFile(Metadata metadata) {
-        if (!ownerService.hasOwnerAccess(metadata)) {
+    public Path getFile(Metadata metadata, boolean ownerCheck) {
+        if (ownerCheck) {
+            if (!ownerService.hasOwnerAccess(metadata)) {
             throw new org.springframework.security.access.AccessDeniedException("File is unavailable");
+            }
         }
+
         return getFileForAuthorizedDownload(metadata);
     }
 
@@ -525,7 +528,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
             throw new IllegalArgumentException("File with name '" + newFilename + "' already exists in " + cleanPath);
         }
 
-        Path source = getFile(metadata);
+        Path source = getFile(metadata, true);
         fileDiskStorageService.renameFile(source, newFilename, ownerService.rootUsername(metadata));
         String oldExtension = metadata.getExtension();
         metadata.setFilename(newFilename);
@@ -545,7 +548,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
 
     public void updateFileContent(Metadata metadata, byte[] newContent) {
         ownerService.requirePermission(metadata, FileStoragePermission.EDIT);
-        Path file = getFile(metadata);
+        Path file = getFile(metadata, true);
         fileDiskStorageService.overwriteFile(file, newContent);
         metadata.setModificationDate(LocalDateTime.now());
         updateMetadata(metadata);
@@ -555,7 +558,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
     public Metadata copyFileToPath(Metadata metadata, String destPath) {
         ownerService.requirePermission(metadata, FileStoragePermission.READ);
         requireWritablePath(destPath);
-        Path source = getFile(metadata);
+        Path source = getFile(metadata, true);
         String destFullPath = destPath + File.separator + metadata.getFilename();
         Path destination = fileDiskStorageService.getFile(destFullPath, ownerService.currentUser().getUsername());
 
@@ -595,7 +598,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
 
     private void moveFileWithinRoot(Metadata metadata, String destPath, UUID rootOwnerId) {
         ownerService.requirePermission(metadata, FileStoragePermission.MOVE);
-        Path source = getFile(metadata);
+        Path source = getFile(metadata, true);
         String destFullPath = destPath + File.separator + metadata.getFilename();
         Path destination = fileDiskStorageService.getFile(destFullPath, ownerService.rootUsername(metadata));
 
@@ -621,10 +624,9 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         fileDBStorageService.update(metadata);
     }
 
-    public byte[] readFile(Metadata metadata) {
-        Path file = getFile(metadata);
-        try {
-            FileInputStream fis = new FileInputStream(file.toFile());
+    public byte[] readFileNoOwnerCheck(Metadata metadata) {
+        Path file = getFile(metadata, false);
+        try (FileInputStream fis = new FileInputStream(file.toFile())) {
             return fis.readAllBytes();
         } catch (Exception e) {
             log.error("Cannot get file: " + metadata.getId() + ", path = " + file.toString(), e);
