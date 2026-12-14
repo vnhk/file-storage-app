@@ -93,7 +93,7 @@ public class FileStorageApiHelper {
         try {
             Metadata metadata = fileServiceManager.getMetadata(metadataUuid);
             // Validate access while the authenticated request is active.
-            fileServiceManager.getFile(metadata);
+            fileServiceManager.getFile(metadata, true);
             log.info("Metadata loaded id={}, filename={}, path={}, size={}, encrypted={}",
                     metadata.getId(), metadata.getFilename(), metadata.getPath(), metadata.getFileSize(), metadata.isEncrypted());
 
