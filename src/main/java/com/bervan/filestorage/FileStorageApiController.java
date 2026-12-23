@@ -118,6 +118,13 @@ public class FileStorageApiController {
         return policies.untrackedExtensions(path);
     }
 
+    private ResponseEntity.BodyBuilder counted(String operation, HttpStatus status, int completed, int total) {
+        log.info("File operation={} completed={}/{} status={}", operation, completed, total, status.value());
+        return ResponseEntity.status(status)
+                .header("X-Completed-Count", Integer.toString(completed))
+                .header("X-Requested-Count", Integer.toString(total));
+    }
+
     @PostMapping("/upload")
     public ResponseEntity<?> upload(
             @RequestParam(defaultValue = "/") String path,
@@ -126,6 +133,7 @@ public class FileStorageApiController {
             @RequestParam(defaultValue = "false") boolean overwriteTrash,
             @RequestParam("files") List<MultipartFile> files
     ) {
+        int completed = 0;
         List<MetadataDto> saved = new ArrayList<>();
         for (MultipartFile file : files) {
             try {
@@ -137,6 +145,7 @@ public class FileStorageApiController {
                     var response = fileServiceManager.save(file, description, path, overwriteTrash);
                     response.getMetadata().forEach(m -> saved.add(MetadataDto.from(m)));
                 }
+                completed++;
             } catch (TrashConflictException e) {
                 TrashConflictResponse response = TrashConflictResponse.ofSingleConflict(
                         e.getMetadataId().toString(),
@@ -144,21 +153,21 @@ public class FileStorageApiController {
                         e.getPath(),
                         e.getMessage()
                 );
-                return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+                return counted("upload", HttpStatus.CONFLICT, completed, files.size()).body(response);
             } catch (TrashZipConflictException e) {
                 TrashConflictResponse response = TrashConflictResponse.ofZipConflict(
                         e.getConflicts(),
                         e.getMessage()
                 );
-                return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+                return counted("upload", HttpStatus.CONFLICT, completed, files.size()).body(response);
             } catch (AccessDeniedException e) {
-                return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+                return counted("upload", HttpStatus.FORBIDDEN, completed, files.size()).build();
             } catch (Exception e) {
                 log.error("Failed to upload file", e);
-                return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+                return counted("upload", HttpStatus.INTERNAL_SERVER_ERROR, completed, files.size()).build();
             }
         }
-        return ResponseEntity.ok(saved);
+        return counted("upload", HttpStatus.OK, completed, files.size()).body(saved);
     }
 
     @GetMapping("/trash")
@@ -173,54 +182,58 @@ public class FileStorageApiController {
 
     @PostMapping("/trash/restore")
     public ResponseEntity<Void> restoreFromTrash(@RequestBody List<UUID> ids) {
+        int completed = 0;
         try {
             for (UUID id : ids) {
                 Metadata m = fileServiceManager.getMetadata(id);
                 if (m != null) {
                     fileServiceManager.restoreFromTrash(m);
+                    completed++;
                 }
             }
-            return ResponseEntity.ok().build();
+            return counted("restore", HttpStatus.OK, completed, ids.size()).build();
         } catch (IllegalStateException e) {
-            return ResponseEntity.status(HttpStatus.CONFLICT).build();
+            return counted("restore", HttpStatus.CONFLICT, completed, ids.size()).build();
         } catch (AccessDeniedException e) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+            return counted("restore", HttpStatus.FORBIDDEN, completed, ids.size()).build();
         } catch (Exception e) {
             log.error("Failed to restore items from trash", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return counted("restore", HttpStatus.INTERNAL_SERVER_ERROR, completed, ids.size()).build();
         }
     }
 
     @PostMapping("/trash/permanent")
     public ResponseEntity<Void> deletePermanently(@RequestBody List<UUID> ids) {
+        int completed = 0;
         try {
             for (UUID id : ids) {
                 Metadata m = fileServiceManager.getMetadata(id);
                 if (m != null) {
                     if (!Boolean.TRUE.equals(m.isInTrash())) {
                         log.error("SAFETY GUARD: Rejecting permanent deletion of item not in trash: {}", id);
-                        return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
+                        return counted("permanent-delete", HttpStatus.BAD_REQUEST, completed, ids.size()).build();
                     }
                     fileServiceManager.deletePermanently(m);
+                    completed++;
                 }
             }
-            return ResponseEntity.ok().build();
+            return counted("permanent-delete", HttpStatus.OK, completed, ids.size()).build();
         } catch (IllegalStateException e) {
             log.error("Safety guard triggered: " + e.getMessage());
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
+            return counted("permanent-delete", HttpStatus.BAD_REQUEST, completed, ids.size()).build();
         } catch (AccessDeniedException e) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+            return counted("permanent-delete", HttpStatus.FORBIDDEN, completed, ids.size()).build();
         } catch (Exception e) {
             log.error("Failed to permanently delete items", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return counted("permanent-delete", HttpStatus.INTERNAL_SERVER_ERROR, completed, ids.size()).build();
         }
     }
 
     @DeleteMapping("/trash/empty")
     public ResponseEntity<Void> emptyTrash() {
         try {
-            fileServiceManager.emptyTrash();
-            return ResponseEntity.ok().build();
+            var result = fileServiceManager.emptyTrash();
+            return counted("empty-trash", HttpStatus.OK, result.deleted(), result.requested()).build();
         } catch (AccessDeniedException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         } catch (Exception e) {
@@ -245,17 +258,40 @@ public class FileStorageApiController {
         }
     }
 
+    public record TrashResult(List<UUID> failedIds) {}
+
+    @PostMapping("/trash")
+    public ResponseEntity<TrashResult> moveToTrash(@RequestBody List<UUID> ids) {
+        if (ids.isEmpty() || ids.stream().anyMatch(id -> id == null)) {
+            return ResponseEntity.badRequest().build();
+        }
+        // Each item uses the same permission check and transaction as a single deletion.
+        List<UUID> failed = new ArrayList<>();
+        List<UUID> distinct = ids.stream().distinct().toList();
+        for (UUID id : distinct) {
+            if (!trashItem(id).is2xxSuccessful()) failed.add(id);
+        }
+        return counted("trash", HttpStatus.OK, distinct.size() - failed.size(), distinct.size())
+                .body(new TrashResult(failed));
+    }
+
     @DeleteMapping("/{id}")
     public ResponseEntity<Void> delete(@PathVariable UUID id) {
+        HttpStatus status = trashItem(id);
+        return counted("trash", status, status.is2xxSuccessful() ? 1 : 0, 1).build();
+    }
+
+    private HttpStatus trashItem(UUID id) {
         try {
-            Metadata m = fileServiceManager.getMetadata(id);
-            fileServiceManager.delete(m);
-            return ResponseEntity.ok().build();
+            Metadata item = fileServiceManager.getMetadata(id);
+            if (item == null) return HttpStatus.NOT_FOUND;
+            fileServiceManager.delete(item);
+            return HttpStatus.OK;
         } catch (AccessDeniedException e) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+            return HttpStatus.FORBIDDEN;
         } catch (Exception e) {
             log.error("Failed to delete item: " + id, e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return HttpStatus.INTERNAL_SERVER_ERROR;
         }
     }
 
@@ -276,6 +312,8 @@ public class FileStorageApiController {
     @PostMapping("/move")
     public ResponseEntity<Void> moveAll(@RequestBody MoveFilesRequest request,
                                         @RequestParam(required = false) String destPath) {
+        int completed = 0;
+        int requested = request.getIds() == null ? 0 : request.getIds().size();
         try {
             String targetPath = destPath != null && !destPath.isBlank() ? destPath : request.getDestPath();
             if (targetPath == null || request.getIds() == null) {
@@ -285,14 +323,15 @@ public class FileStorageApiController {
                 Metadata m = fileServiceManager.getMetadata(id);
                 if (m != null) {
                     fileServiceManager.moveFileToPath(m, targetPath);
+                    completed++;
                 }
             }
-            return ResponseEntity.ok().build();
+            return counted("move", HttpStatus.OK, completed, requested).build();
         } catch (AccessDeniedException e) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+            return counted("move", HttpStatus.FORBIDDEN, completed, requested).build();
         } catch (Exception e) {
             log.error("Failed to move items", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return counted("move", HttpStatus.INTERNAL_SERVER_ERROR, completed, requested).build();
         }
     }
 

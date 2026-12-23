@@ -419,7 +419,7 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         try {
             fileDiskStorageService.delete(item.getPath(), item.getFilename(), ownerService.rootUsername(item));
         } catch (Exception e) {
-            log.error("Could not delete file from storage: " + item.getFilename(), e);
+            throw new RuntimeException("Could not delete file from storage: " + item.getFilename(), e);
         }
     }
 
@@ -441,18 +441,23 @@ public class FileServiceManager extends BaseService<UUID, Metadata> {
         return fileDBStorageService.loadTrash();
     }
 
+    public record EmptyTrashResult(int deleted, int requested) {}
+
     @Transactional
-    public void emptyTrash() {
+    public EmptyTrashResult emptyTrash() {
+        int deleted = 0;
         Set<Metadata> trashItems = fileDBStorageService.loadTrash();
         log.info("Emptying trash: found {} items to delete permanently.", trashItems.size());
         for (Metadata item : trashItems) {
             if (item != null && Boolean.TRUE.equals(item.isInTrash())) {
                 deletePermanently(item);
+                deleted++;
             } else {
                 log.warn("SAFETY GUARD: Skipping item during emptyTrash because inTrash is not true: {}",
                         item != null ? item.getFilename() : "null");
             }
         }
+        return new EmptyTrashResult(deleted, trashItems.size());
     }
 
     @Override
