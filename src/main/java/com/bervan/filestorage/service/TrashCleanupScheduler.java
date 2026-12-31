@@ -1,13 +1,9 @@
 package com.bervan.filestorage.service;
 
-import com.bervan.common.user.User;
-import com.bervan.common.user.UserRepository;
+import com.bervan.common.service.SystemUserExecutor;
 import com.bervan.filestorage.model.Metadata;
 import com.bervan.logging.JsonLogger;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.authority.SimpleGrantedAuthority;
-import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -18,14 +14,14 @@ public class TrashCleanupScheduler {
     private final JsonLogger log = JsonLogger.getLogger(getClass(), "file-storage");
     private final FileServiceManager fileServiceManager;
     private final FileDBStorageService fileDBStorageService;
-    private final UserRepository userRepository;
+    private final SystemUserExecutor systemUser;
 
     public TrashCleanupScheduler(FileServiceManager fileServiceManager,
                                  FileDBStorageService fileDBStorageService,
-                                 UserRepository userRepository) {
+                                 SystemUserExecutor systemUser) {
         this.fileServiceManager = fileServiceManager;
         this.fileDBStorageService = fileDBStorageService;
-        this.userRepository = userRepository;
+        this.systemUser = systemUser;
     }
 
     /**
@@ -34,21 +30,13 @@ public class TrashCleanupScheduler {
      */
     @Scheduled(cron = "0 0 2 * * *")
     public void cleanupExpiredTrash() {
+        systemUser.run(this::cleanup);
+    }
+
+    private void cleanup() {
         LocalDateTime cutoff = LocalDateTime.now().minusDays(30);
         log.info("Running daily trash cleanup for items deleted before: {}", cutoff);
         try {
-            // Background scheduled threads do not have an active SecurityContext.
-            // Authenticate as system user with ROLE_USER so that @PreAuthorize("hasRole('USER')") on repository.delete allows deletion.
-            User systemUser = userRepository.findByUsername("COMMON_USER")
-                    .orElseGet(() -> userRepository.findAll().stream().findFirst().orElse(null));
-
-            if (systemUser != null) {
-                UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
-                        systemUser, null, List.of(new SimpleGrantedAuthority("ROLE_USER"))
-                );
-                SecurityContextHolder.getContext().setAuthentication(auth);
-            }
-
             List<Metadata> expiredItems = fileDBStorageService.findExpiredTrash(cutoff);
             if (expiredItems.isEmpty()) {
                 log.info("No expired trash items found.");
@@ -70,8 +58,6 @@ public class TrashCleanupScheduler {
             }
         } catch (Exception e) {
             log.error("Error during scheduled trash cleanup", e);
-        } finally {
-            SecurityContextHolder.clearContext();
         }
     }
 }
